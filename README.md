@@ -92,7 +92,9 @@ OW_PREFIX=/경로/to/prefix ./overwatch-nexon-linux-fix.sh install
 ```
 
 전체 경로는 `install` 출력이나 `./overwatch-nexon-linux-fix.sh status` 에서
-확인할 수 있습니다. 아래에서 본인이 쓰는 런처를 찾으세요.
+확인할 수 있습니다. 경로에 공백이 있으면 따옴표로 감싸야 합니다(출력되는 명령에는
+이미 적용돼 있습니다. Heroic 의 래퍼 입력란에는 따옴표 없이 경로를 넣으세요).
+아래에서 본인이 쓰는 런처를 찾으세요.
 
 ### Steam에 비스팀 게임으로 추가한 경우 ✅ 검증됨
 
@@ -275,7 +277,9 @@ sudo update-ca-certificates
 ./overwatch-nexon-linux-fix.sh uninstall
 ```
 
-프리픽스 레지스트리를 백업에서 복원하고 신뢰 목록을 지웁니다.
+프리픽스 레지스트리에서 스크립트가 바꾼 인증서 항목만 백업을 기준으로 되돌리고
+신뢰 목록을 지웁니다. `install` 이후에 기록된 것을 포함해 나머지 레지스트리는 그대로
+둡니다.
 **런처의 실행 옵션/래퍼 설정에서도 스크립트를 지워 주세요.**
 
 ## 무엇을 하는 스크립트인가
