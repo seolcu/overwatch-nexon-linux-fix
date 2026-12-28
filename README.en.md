@@ -230,6 +230,9 @@ prefix registry for real.
   ✓ nothing running outside the wrapper
 ```
 
+`doctor` exits with status `1` if any check shows ✗, and `0` otherwise. `!` warnings
+do not count as failures.
+
 Section **5. environment** is meant to be pasted straight into a bug report.
 
 ## Troubleshooting
@@ -290,6 +293,27 @@ Not this bug. This script only addresses `0xE01300B0`, where the game never star
 Reverts only the certificate entries the script changed in the prefix registry (using
 the backup as the reference) and removes the trust list. The rest of the registry,
 including everything written since `install`, is left as it is.
+
+If you ran `install` on several prefixes, one `uninstall` reverts every recorded one.
+With `OW_PREFIX`, only that prefix is reverted. If any are left, they are listed and
+the trust list and records are kept; if a prefix could not be reverted because it is
+missing or inaccessible, the exit status is `1`. Older versions recorded only the last
+prefix, so earlier ones are just reported when auto-detection finds them; revert those
+with the printed command. Prefixes outside the searched locations are not reported, so
+pass them with `OW_PREFIX` yourself.
+
+If you moved or deleted a prefix, the record of the old path remains and `uninstall`
+keeps failing. Revert a moved prefix with `OW_PREFIX=/new/path ... uninstall`, then drop
+the old record:
+
+```bash
+./overwatch-nexon-linux-fix.sh forget /old/prefix/path
+```
+
+`forget` removes only that record; it does not revert the prefix. If the prefix is just
+temporarily inaccessible, such as on an external drive, reconnect it and run `uninstall`
+instead. Dropping the last record also removes the trust list.
+
 **Remember to remove the wrapper from your launcher's settings too.**
 
 ## What the script actually does
