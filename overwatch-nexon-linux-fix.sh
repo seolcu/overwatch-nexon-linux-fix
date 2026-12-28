@@ -617,6 +617,70 @@ print("     등록 완료 / installed: %s" % thumb)
 PY
 }
 
+# 백업 파일 전체를 되돌리면 설치 이후 게임·런처가 쓴 레지스트리가 모두 사라진다.
+# 우리가 건드린 두 항목(교차서명 인증서, 자체서명 G4 Root)만 백업 시점 상태로 맞춘다.
+revert_cert_entries() {
+    OW_REG="$1/system.reg" OW_BAK="$1/system.reg.bak-overwatch-nexon-fix" \
+    OW_CROSS="$CROSS_G4" OW_SELF="$SELF_SIGNED_G4" python3 - <<'PY'
+import os, shutil, tempfile
+reg, bak = os.environ["OW_REG"], os.environ["OW_BAK"]
+
+def head(store, thumb):
+    return ("[Software\\\\Microsoft\\\\SystemCertificates\\\\%s\\\\Certificates\\\\%s]"
+            % (store, thumb)).lower()
+
+cross = head("CA", os.environ["OW_CROSS"])
+root = head("Root", os.environ["OW_SELF"])
+
+def split(path, heads):
+    # 대상 섹션과 나머지를 나눈다. 다른 바이트는 그대로 보존한다.
+    rest, found, cur = [], {}, None
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        for line in f:
+            if line.startswith("["):
+                low = line.lower()
+                cur = next((h for h in heads if low.startswith(h)), None)
+            (rest if cur is None else found.setdefault(cur, [])).append(line)
+    return rest, found
+
+saved = split(bak, (cross, root))[1]
+# Root 항목은 백업에 있을 때만 되살린다 (없었다면 지금 상태를 건드리지 않는다).
+heads = (cross, root) if root in saved else (cross,)
+out = split(reg, heads)[0]
+for h in heads:
+    if h in saved:
+        if out and not out[-1].endswith("\n"):
+            out.append("\n")
+        if out and out[-1].strip():
+            out.append("\n")
+        out.extend(saved[h])
+
+fd, tmp = tempfile.mkstemp(prefix=".system.reg.tmp-", dir=os.path.dirname(reg) or ".")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        f.writelines(out)
+    shutil.copymode(reg, tmp)
+    os.replace(tmp, reg)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+}
+
+# 안내 문구의 실행 명령은 셸(Steam 실행 옵션, Lutris, 터미널)에 그대로 붙여 넣는다.
+# 경로에 공백이나 셸 특수문자가 있으면 따옴표로 감싼다.
+shell_path() {
+    local special='[][[:space:]"'\''\\$`&;|<>()*?#!{}]' q="'\\''"
+    if [[ "$1" =~ $special ]]; then
+        printf "'%s'" "${1//\'/$q}"
+    else
+        printf '%s' "$1"
+    fi
+}
+
 # ── 서브커맨드 ────────────────────────────────────────────────────────────
 cmd_install() {
     check_deps
@@ -626,6 +690,7 @@ cmd_install() {
     echo "$pfx" > "$STATE_DIR/prefix"
     prepare_prefix "$pfx"
     build_certdir
+    local self_cmd; self_cmd="$(shell_path "$SELF")"
     cat <<EOF
 
 $(msg "설치 완료 / installed.")
@@ -633,27 +698,27 @@ $(msg "설치 완료 / installed.")
   이제 게임을 아래 명령으로 감싸서 실행해야 합니다.
   Now the game has to be launched through this wrapper:
 
-      $SELF run <원래 실행 명령>
+      $self_cmd run <원래 실행 명령>
 
   런처별 설정 방법:
 
    · Steam (비스팀 게임 추가)
        배틀넷 바로가기 → 속성 → 실행 옵션:
-         $SELF run %command%
+         $self_cmd run %command%
 
    · Lutris
        게임 우클릭 → Configure → System options → Command prefix:
-         $SELF run
+         $self_cmd run
 
    · Heroic
        게임 Settings → Advanced → Wrapper command 에 추가:
          $SELF run
 
    · Bottles (래퍼 필드가 없으므로 터미널에서 실행)
-         $SELF run bottles-cli run -b "보틀이름" -p "Battle.net"
+         $self_cmd run bottles-cli run -b "보틀이름" -p "Battle.net"
 
    · 순정 wine / 직접 실행
-         $SELF run wine "C:\\\\...\\\\Battle.net Launcher.exe"
+         $self_cmd run wine "C:\\\\...\\\\Battle.net Launcher.exe"
 
   자세한 설명과 문제 해결은 README 를 보세요.
   See the README for details and troubleshooting.
@@ -683,7 +748,7 @@ cmd_status() {
     fi
     echo
     echo "실행 래퍼 / launch wrapper:"
-    echo "  $SELF run <command>"
+    echo "  $(shell_path "$SELF") run <command>"
     echo
     echo "자세한 진단 / full diagnostics:"
     echo "  $SELF doctor"
@@ -1164,8 +1229,9 @@ cmd_uninstall() {
    게임·런처·Steam 을 종료한 뒤 다시 실행하세요."
     fi
     if [ -f "$pfx/system.reg.bak-overwatch-nexon-fix" ]; then
-        cp "$pfx/system.reg.bak-overwatch-nexon-fix" "$pfx/system.reg"
-        msg "프리픽스 레지스트리 복원 / prefix registry restored"
+        check_deps python3
+        revert_cert_entries "$pfx"
+        msg "프리픽스의 인증서 항목 복원 / prefix certificate entries restored"
     else
         warn "백업이 없어 레지스트리는 그대로 둡니다 (교차서명 인증서는 무해합니다)
    No backup found; leaving the registry as is (the certificate is harmless)."

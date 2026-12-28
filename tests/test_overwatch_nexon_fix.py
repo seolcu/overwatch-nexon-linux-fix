@@ -645,6 +645,70 @@ class OverwatchNexonFixTests(unittest.TestCase):
         self.assertTrue(out_pem.is_file())
         self.assertEqual(cert_sha1_from_pem(out_pem.read_text(encoding="utf-8")), SELF_SIGNED_G4)
 
+    def test_uninstall_keeps_registry_changes_made_after_install(self):
+        pfx = self.root / "uninstall-pfx"
+        pfx.mkdir()
+        reg = pfx / "system.reg"
+        backup = pfx / "system.reg.bak-overwatch-nexon-fix"
+        header = "WINE REGISTRY Version 2\n"
+        original = '\n[Software\\\\Original] 1\n"a"="1"\n'
+        later = '\n[Software\\\\AfterInstall] 2\n"b"="2"\n'
+        # 복원은 키 단위이므로 인증서 본문은 임의의 바이트로 충분하다.
+        root = "\n" + format_wine_reg_cert_section("Root", SELF_SIGNED_G4, b"root-blob")
+        env = dict(self.base_env(), OW_PREFIX=str(pfx))
+        # 호스트에 떠 있는 wineserver 와 무관하게
+        (self.bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (self.bin_dir / "pgrep").chmod(0o755)
+
+        reg.write_text(header + original, encoding="utf-8")
+        res = self.run_sourced(f'prepare_prefix "{pfx}"', env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # 백업에는 Root 항목이 있었고 설치 때 지워진 상태를 만든다.
+        backup.write_text(header + root + original, encoding="utf-8")
+        reg.write_text(reg.read_text(encoding="utf-8") + later, encoding="utf-8")
+        reg.chmod(0o640)
+
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        text = reg.read_text(encoding="utf-8")
+        self.assertIn(original.strip(), text)
+        self.assertIn(later.strip(), text)
+        self.assertNotIn(CROSS_G4, text)
+        self.assertEqual(text.count(root.strip()), 1)
+        self.assertEqual(stat.S_IMODE(reg.stat().st_mode), 0o640)
+
+    def test_uninstall_keeps_cross_cert_that_predates_install(self):
+        pfx = self.root / "preinstalled-pfx"
+        pfx.mkdir()
+        cross = "\n" + format_wine_reg_cert_section("CA", CROSS_G4, b"pre-existing")
+        for name in ("system.reg", "system.reg.bak-overwatch-nexon-fix"):
+            (pfx / name).write_text("WINE REGISTRY Version 2\n" + cross, encoding="utf-8")
+        env = dict(self.base_env(), OW_PREFIX=str(pfx))
+        (self.bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (self.bin_dir / "pgrep").chmod(0o755)
+
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual((pfx / "system.reg").read_text(encoding="utf-8").count(cross.strip()), 1)
+
+    def test_printed_launch_command_survives_spaces_and_quotes(self):
+        script_dir = self.root / "새 폴더 it's $HOME"
+        script_dir.mkdir()
+        copy = script_dir / SCRIPT.name
+        shutil.copy(SCRIPT, copy)
+        pfx = self.root / "status-pfx"
+        pfx.mkdir()
+        (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        env = dict(self.base_env(), OW_PREFIX=str(pfx))
+
+        res = run_cmd([str(copy), "status"], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        printed = next(l for l in res.stdout.splitlines() if l.endswith(" run <command>"))
+        command = printed.strip()[: -len(" run <command>")]
+        res = run_cmd(["sh", "-c", f"printf '%s' {command}"], env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, str(copy.resolve()))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

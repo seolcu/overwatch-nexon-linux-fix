@@ -101,7 +101,8 @@ The wrapper command is the same for every launcher:
 ```
 
 Get the full path from the `install` output or from
-`./overwatch-nexon-linux-fix.sh status`. Find your launcher below.
+`./overwatch-nexon-linux-fix.sh status`. If the path contains spaces, quote it (the
+printed commands already are; in Heroic's wrapper field enter the path without quotes). Find your launcher below.
 
 ### Steam, as a non-Steam game ✅ verified
 
@@ -286,7 +287,9 @@ Not this bug. This script only addresses `0xE01300B0`, where the game never star
 ./overwatch-nexon-linux-fix.sh uninstall
 ```
 
-Restores the prefix registry from the backup and removes the trust list.
+Reverts only the certificate entries the script changed in the prefix registry (using
+the backup as the reference) and removes the trust list. The rest of the registry,
+including everything written since `install`, is left as it is.
 **Remember to remove the wrapper from your launcher's settings too.**
 
 ## What the script actually does
