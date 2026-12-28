@@ -125,8 +125,9 @@ CERT_EOF
 
 # ── 사전 점검 ─────────────────────────────────────────────────────────────
 check_deps() {
-    local missing=()
-    for c in bwrap openssl python3 find; do
+    local cmds=("$@") missing=() c
+    [ ${#cmds[@]} -eq 0 ] && cmds=(bwrap openssl python3 find)
+    for c in "${cmds[@]}"; do
         command -v "$c" >/dev/null 2>&1 || missing+=("$c")
     done
     [ ${#missing[@]} -eq 0 ] && return
@@ -217,9 +218,10 @@ find_steam_runtime() {
     # 먼저 오도록 내림차순으로 본다.
     for r in "${XDG_DATA_HOME:-$HOME/.local/share}/umu" \
              "$HOME/.var/app/com.usebottles.bottles/data/umu"; do
-        for d in $(find "$r" -maxdepth 1 -type d -name 'steamrt*' 2>/dev/null | sort -rV); do
-            [ -x "$d/run" ] && { echo "$d/run"; return 0; }
-        done
+        [ -d "$r" ] || continue
+        while IFS= read -r d; do
+            [ -n "$d" ] && [ -x "$d/run" ] && { echo "$d/run"; return 0; }
+        done < <(find "$r" -maxdepth 1 -type d -name 'steamrt*' 2>/dev/null | sort -rV)
     done
     return 1
 }
@@ -267,6 +269,21 @@ resolve_prefix() {
     printf '%s' "$found"
 }
 
+# OW_PREFIX 가 명시되면 저장된 프리픽스보다 우선한다.
+target_prefix() {
+    if [ -n "${OW_PREFIX:-}" ]; then
+        resolve_prefix
+        return
+    fi
+    local pfx
+    pfx="$(cat "$STATE_DIR/prefix" 2>/dev/null || true)"
+    if [ -n "$pfx" ] && [ -f "$pfx/system.reg" ]; then
+        printf '%s' "$pfx"
+        return
+    fi
+    resolve_prefix
+}
+
 # ── 신뢰 목록 디렉토리 생성 ───────────────────────────────────────────────
 host_bundle() {
     local p
@@ -280,25 +297,31 @@ host_bundle() {
 }
 
 build_certdir() {
-    local src stamp cur
+    local src stamp cur stage old="" rc=0
     src="$(host_bundle)"
     stamp="$CERTDIR/.built-from"
     cur="$(sha256sum "$src" | cut -d' ' -f1)"
-    [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$cur" ] && return
+    if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$cur" ] \
+        && [ -f "$CERTDIR/ca-certificates.crt" ] \
+        && [ -f "$CERTDIR/ca-bundle.crt" ] \
+        && [ -e "$CERTDIR/244b5494.0" ]; then
+        return
+    fi
 
     msg "신뢰 목록 생성 중 / building trust list (source: $src)"
-    rm -rf "$CERTDIR"; mkdir -p "$CERTDIR"
+    mkdir -p "$STATE_DIR"
+    stage="$(mktemp -d "$STATE_DIR/certs.tmp.XXXXXX")"
 
-    OW_SRC="$src" OW_OUT="$CERTDIR" OW_DROP="$SELF_SIGNED_G4" OW_PIN="$PINNED_ROOT" \
+    OW_SRC="$src" OW_OUT="$stage" OW_DROP="$SELF_SIGNED_G4" OW_PIN="$PINNED_ROOT" \
     OW_PIN_B64="$ASSURED_ID_ROOT_B64" OW_SENTINEL="$PRESSURE_VESSEL_SENTINEL" \
-    OW_SENTINEL_B64="$PRESSURE_VESSEL_SENTINEL_B64" python3 - <<'PY'
+    OW_SENTINEL_B64="$PRESSURE_VESSEL_SENTINEL_B64" python3 - <<'PY' || rc=$?
 import base64, hashlib, os, re, subprocess, tempfile, textwrap
 src, out  = os.environ["OW_SRC"], os.environ["OW_OUT"]
 drop, pin = os.environ["OW_DROP"], os.environ["OW_PIN"]
 sentinel  = os.environ["OW_SENTINEL"]
 blocks, cur = [], []
 for line in open(src, encoding="utf-8", errors="replace"):
-    line = line.rstrip("\n")
+    line = line.rstrip("\r\n")
     if line.startswith("-----BEGIN CERTIFICATE-----"): cur = [line]
     elif line.startswith("-----END CERTIFICATE-----"):
         cur.append(line); blocks.append("\n".join(cur)); cur = []
@@ -373,50 +396,100 @@ for n in ("ca-certificates.crt", "ca-bundle.crt"):
 print("  인증서 %d개 유지, 1개 제외 / kept %d, removed 1" % (len(kept), len(kept)))
 PY
 
-    # pressure-vessel 은 c_rehash 레이아웃을 요구한다
-    openssl rehash "$CERTDIR" >/dev/null 2>&1 || c_rehash "$CERTDIR" >/dev/null 2>&1 \
-        || die "openssl rehash 실패 / openssl rehash failed"
-    echo "$cur" > "$stamp"
+    if [ "$rc" -eq 0 ]; then
+        # pressure-vessel 은 c_rehash 레이아웃을 요구한다
+        if ! openssl rehash "$stage" >/dev/null 2>&1 && ! c_rehash "$stage" >/dev/null 2>&1; then
+            rm -rf "$stage"
+            die "openssl rehash 실패 / openssl rehash failed"
+        fi
+        printf '%s\n' "$cur" > "$stage/.built-from" || rc=$?
+    fi
+
+    if [ "$rc" -ne 0 ]; then
+        rm -rf "$stage"
+        return "$rc"
+    fi
+
+    if [ -e "$CERTDIR" ]; then
+        old="$(mktemp -u "$STATE_DIR/certs.old.XXXXXX")"
+        mv "$CERTDIR" "$old"
+    fi
+    if mv "$stage" "$CERTDIR"; then
+        if [ -n "$old" ]; then rm -rf "$old"; fi
+    else
+        if [ -n "$old" ]; then mv "$old" "$CERTDIR" 2>/dev/null || true; fi
+        rm -rf "$stage"
+        die "신뢰 목록 교체 실패 / failed to install trust list"
+    fi
 }
 
 # ── 프리픽스에 교차서명 인증서 설치 ───────────────────────────────────────
-# system.reg 의 인증서 저장소 항목에서 Blob 을 꺼내 실제 인증서의 SHA-1 을 출력한다.
-# 키 이름만 grep 하면 Blob 이 깨져 있어도 "설치됨"으로 보이기 때문에 값까지 확인한다.
-#   $1 프리픽스   $2 저장소 (CA | Root | Disallowed)   $3 지문
-reg_cert_sha1() {
-    OW_REG="$1/system.reg" OW_STORE="$2" OW_THUMB="$3" python3 - <<'PY' 2>/dev/null || true
-import hashlib, os, struct
+# system.reg 의 인증서 저장소 항목에서 Blob 을 꺼내 실제 인증서의 SHA-1 또는 PEM 을
+# 출력한다. 키 이름만 grep 하면 Blob 이 깨져 있어도 "설치됨"으로 보이기 때문에 값까지
+# 확인한다.
+#   $1 프리픽스   $2 저장소 (CA | Root | Disallowed)   $3 지문   $4 모드 (sha1 | pem)
+_reg_cert_extract() {
+    OW_REG="$1/system.reg" OW_STORE="$2" OW_THUMB="$3" OW_MODE="$4" python3 - <<'PY' 2>/dev/null || true
+import base64, hashlib, os, struct, textwrap
 reg = os.environ["OW_REG"]
-head = "[Software\\\\Microsoft\\\\SystemCertificates\\\\%s\\\\Certificates\\\\%s]" % (
-       os.environ["OW_STORE"], os.environ["OW_THUMB"])
+head = ("[Software\\\\Microsoft\\\\SystemCertificates\\\\%s\\\\Certificates\\\\%s]" % (
+       os.environ["OW_STORE"], os.environ["OW_THUMB"])).lower()
+mode = os.environ["OW_MODE"]
 
+last_hex = None
 hexs, inside, collecting = [], False, False
-for line in open(reg, encoding="utf-8", errors="replace"):
-    line = line.rstrip("\n")
+for raw in open(reg, encoding="utf-8", errors="replace"):
+    line = raw.rstrip("\r\n")
     if line.startswith("["):
-        if inside: break
-        inside = line.startswith(head)
+        if inside and hexs:
+            last_hex = "".join(hexs)
+        hexs, collecting = [], False
+        inside = line.lower().startswith(head)
         continue
     if not inside:
         continue
-    if line.startswith('"Blob"=hex:'):
-        collecting = True; line = line[len('"Blob"=hex:'):]
+    if line.lower().startswith('"blob"=hex:'):
+        collecting = True; line = line[len('"blob"=hex:'):]
     elif not collecting:
         continue
     more = line.endswith("\\")
     hexs.append(line[:-1] if more else line)
     collecting = more
-    if not more: break
+    if not more:
+        last_hex = "".join(hexs)
+        hexs = []
 
-blob = bytes.fromhex("".join(hexs).replace(",", "").strip())
+if inside and hexs:
+    last_hex = "".join(hexs)
+if not last_hex:
+    raise SystemExit(0)
+
+blob = bytes.fromhex(last_hex.replace(",", "").strip())
 off = 0
 while off + 12 <= len(blob):
     prop, _enc, length = struct.unpack_from("<III", blob, off)
+    if off + 12 + length > len(blob):
+        break
     val = blob[off + 12:off + 12 + length]
     if prop == 32:                                  # CERT_CERT_PROP_ID = DER 본문
-        print(hashlib.sha1(val).hexdigest().upper()); break
+        if mode == "sha1":
+            print(hashlib.sha1(val).hexdigest().upper())
+        elif mode == "pem":
+            b64 = base64.b64encode(val).decode("ascii")
+            print("-----BEGIN CERTIFICATE-----")
+            print("\n".join(textwrap.wrap(b64, 64)))
+            print("-----END CERTIFICATE-----")
+        break
     off += 12 + length
 PY
+}
+
+reg_cert_sha1() {
+    _reg_cert_extract "$1" "$2" "$3" sha1
+}
+
+reg_cert_pem() {
+    _reg_cert_extract "$1" "$2" "$3" pem
 }
 
 cert_installed() {
@@ -435,26 +508,36 @@ purge_self_signed_root() {
     self_signed_root_present "$pfx" || return 0
     msg "프리픽스 Root 에서 자체서명 G4 제거 / removing self-signed G4 from the prefix Root store"
     OW_REG="$pfx/system.reg" OW_THUMB="$SELF_SIGNED_G4" python3 - <<'PY'
-import os
+import os, shutil, tempfile
 reg  = os.environ["OW_REG"]
-head = "[Software\\\\Microsoft\\\\SystemCertificates\\\\Root\\\\Certificates\\\\%s]" % (
-       os.environ["OW_THUMB"])
+head = ("[Software\\\\Microsoft\\\\SystemCertificates\\\\Root\\\\Certificates\\\\%s]" % (
+       os.environ["OW_THUMB"])).lower()
 out, skipping = [], False
-for line in open(reg, encoding="utf-8", errors="replace"):
-    if line.startswith("["):
-        skipping = line.startswith(head)
-    if not skipping:
-        out.append(line)
-tmp = reg + ".tmp-overwatch-nexon-fix"
-with open(tmp, "w", encoding="utf-8") as f:
-    f.writelines(out)
-os.replace(tmp, reg)
+with open(reg, encoding="utf-8", errors="replace") as f:
+    for line in f:
+        if line.startswith("["):
+            skipping = line.rstrip("\r\n").lower().startswith(head)
+        if not skipping:
+            out.append(line)
+fd, tmp = tempfile.mkstemp(prefix=".system.reg.tmp-", dir=os.path.dirname(reg) or ".")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(out)
+    shutil.copymode(reg, tmp)
+    os.replace(tmp, reg)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 PY
 }
 
 # 프리픽스에 필요한 두 가지를 한꺼번에 맞춘다: 교차서명 인증서 설치 + 자체서명 G4 제거.
 prepare_prefix() {
-    local pfx="$1" reg="$pfx/system.reg" need_cert=0 need_purge=0
+    local pfx="$1"
+    local reg="$pfx/system.reg" need_cert=0 need_purge=0
     if ! cert_installed "$pfx"; then need_cert=1; fi
     if self_signed_root_present "$pfx"; then need_purge=1; fi
 
@@ -475,15 +558,14 @@ prepare_prefix() {
 }
 
 install_cert() {
-    local pfx="$1" reg="$pfx/system.reg"
+    local pfx="$1"
+    local reg="$pfx/system.reg"
     msg "교차서명 인증서 설치 / installing cross-certificate"
 
-    mkdir -p "$STATE_DIR"
-    printf '%s' "$CROSS_G4_B64" | base64 -d > "$STATE_DIR/crossg4.der"
-    OW_REG="$reg" OW_DER="$STATE_DIR/crossg4.der" OW_THUMB="$CROSS_G4" python3 - <<'PY'
-import os, hashlib, struct, time
-reg, der_path, thumb = os.environ["OW_REG"], os.environ["OW_DER"], os.environ["OW_THUMB"]
-der = open(der_path, "rb").read()
+    OW_REG="$reg" OW_B64="$CROSS_G4_B64" OW_THUMB="$CROSS_G4" python3 - <<'PY'
+import base64, hashlib, os, shutil, struct, tempfile, time
+reg, thumb = os.environ["OW_REG"], os.environ["OW_THUMB"]
+der = base64.b64decode("".join(os.environ["OW_B64"].split()))
 sha1 = hashlib.sha1(der).digest()
 if sha1.hex().upper() != thumb:
     raise SystemExit("내장 인증서 지문 불일치 — 스크립트가 손상되었습니다 / "
@@ -505,8 +587,32 @@ lines.append(cur)
 now = int(time.time())
 ft = (now + 11644473600) * 10000000
 key = "Software\\\\Microsoft\\\\SystemCertificates\\\\CA\\\\Certificates\\\\" + thumb
-with open(reg, "a", encoding="utf-8") as f:
-    f.write("\n[%s] %d\n#time=%x\n%s\n" % (key, now, ft, "\n".join(lines)))
+head = ("[%s]" % key).lower()
+
+out, skipping = [], False
+with open(reg, encoding="utf-8", errors="replace") as f:
+    for line in f:
+        if line.startswith("["):
+            skipping = line.rstrip("\r\n").lower().startswith(head)
+        if not skipping:
+            out.append(line)
+
+if out and not out[-1].endswith("\n"):
+    out.append("\n")
+out.append("\n[%s] %d\n#time=%x\n%s\n" % (key, now, ft, "\n".join(lines)))
+
+fd, tmp = tempfile.mkstemp(prefix=".system.reg.tmp-", dir=os.path.dirname(reg) or ".")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(out)
+    shutil.copymode(reg, tmp)
+    os.replace(tmp, reg)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 print("     등록 완료 / installed: %s" % thumb)
 PY
 }
@@ -558,8 +664,7 @@ EOF
 cmd_status() {
     check_deps
     local pfx
-    pfx="$(cat "$STATE_DIR/prefix" 2>/dev/null || true)"
-    [ -n "$pfx" ] && [ -f "$pfx/system.reg" ] || pfx="$(resolve_prefix)"
+    pfx="$(target_prefix)"
 
     echo "프리픽스 / prefix        : $pfx"
     if cert_installed "$pfx"; then
@@ -659,14 +764,28 @@ write_cross_pem() {
     } > "$1"
 }
 
+# PEM 번들에서 특정 지문의 인증서 PEM 을 꺼낸다.
+bundle_extract() {
+    OW_SRC="$1" OW_FP="$2" python3 - <<'PY'
+import base64, hashlib, os, re, sys
+data = open(os.environ["OW_SRC"], encoding="utf-8", errors="replace").read()
+want = os.environ["OW_FP"]
+for m in re.finditer(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", data, re.S):
+    if hashlib.sha1(base64.b64decode("".join(m.group(1).split()))).hexdigest().upper() == want:
+        print(m.group(0))
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
 # 위의 CROSS_G4 단독 검증은 "우리가 설치한 인증서 자체가 유효하다"만 보여준다.
 # 실제로 확인해야 하는 건 게임의 gamescale64.dll에 박힌 서명(리프+중간 인증서)이
-# 우리가 만든 신뢰 목록으로 핀 루트까지 실제로 검증되는가이다 — 자체서명 G4로
-# 3단계에서 끝나도 두 G4는 Subject Key ID까지 같아서 이름만으로는 로그에서
-# 구분되지 않기 때문에(docs/ANALYSIS.md §6), 실제 파일 기준으로 직접 검증해야
-# 확정적인 답이 나온다.
+# 프리픽스 CA 저장소의 교차서명 G4와 우리가 만든 신뢰 목록을 거쳐 핀 루트까지
+# 실제로 검증되는가이다 — 자체서명 G4로 3단계에서 끝나도 두 G4는 Subject Key ID까지
+# 같아서 이름만으로는 로그에서 구분되지 않기 때문에(docs/ANALYSIS.md §6), 실제 파일
+# 기준으로 직접 검증해야 확정적인 답이 나온다.
 check_dll_chain() {
-    local dll="$1" tmp count rc verify_out
+    local dll="$1" pfx="${2:-}" tmp count rc verify_out cross_pem
     tmp="$(mktemp -d)"
 
     if count="$(OW_DLL="$dll" OW_LEAF="$tmp/leaf.pem" OW_MID="$tmp/mid.pem" OW_INFO="$tmp/info" \
@@ -677,10 +796,10 @@ dll, leaf_path, mid_path, info_path = (os.environ[k] for k in
     ("OW_DLL", "OW_LEAF", "OW_MID", "OW_INFO"))
 
 data = open(dll, "rb").read()
-if data[:2] != b"MZ":
+if len(data) < 0x40 or data[:2] != b"MZ":
     sys.exit("PE 파일이 아닙니다 / not a PE file")
 e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
-if data[e_lfanew:e_lfanew + 4] != b"PE\0\0":
+if e_lfanew + 26 > len(data) or data[e_lfanew:e_lfanew + 4] != b"PE\0\0":
     sys.exit("PE 헤더를 찾지 못했습니다 / bad PE header")
 magic = struct.unpack_from("<H", data, e_lfanew + 24)[0]
 if magic == 0x10b:      # PE32
@@ -689,21 +808,26 @@ elif magic == 0x20b:    # PE32+
     dd_off = e_lfanew + 24 + 112
 else:
     sys.exit("알 수 없는 옵셔널 헤더 / unknown optional header magic")
+if dd_off + 40 > len(data):
+    sys.exit("PE 데이터 디렉터리가 손상되었습니다 / truncated PE data directories")
 # IMAGE_DIRECTORY_ENTRY_SECURITY (인덱스 4) — 이 항목의 VirtualAddress는 예외적으로
 # RVA가 아니라 파일 오프셋이다.
 sec_off, sec_size = struct.unpack_from("<II", data, dd_off + 4 * 8)
-if sec_size == 0:
+if sec_off == 0 or sec_size < 8 or sec_off + 8 > len(data):
     sys.exit("서명이 없는 파일입니다 / file has no embedded signature")
 length, _revision, _cert_type = struct.unpack_from("<IHH", data, sec_off)
+if length < 8 or sec_off + length > len(data):
+    sys.exit("서명 테이블이 손상되었습니다 / malformed signature table")
 pkcs7 = data[sec_off + 8: sec_off + length]
 
-certs_pem = subprocess.run(["openssl", "pkcs7", "-inform", "DER", "-print_certs"],
-                            input=pkcs7, capture_output=True).stdout.decode()
+p7 = subprocess.run(["openssl", "pkcs7", "-inform", "DER", "-print_certs"],
+                    input=pkcs7, capture_output=True)
+certs_pem = p7.stdout.decode("utf-8", errors="replace")
 blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", certs_pem, re.S)
 if not blocks:
     sys.exit("내장 인증서를 찾지 못했습니다 / no embedded certificates found")
 
-leaf_f, mid_f, info = open(leaf_path, "w"), open(mid_path, "w"), []
+leaves, mids, info = [], [], []
 for b in blocks:
     with tempfile.NamedTemporaryFile("w", suffix=".pem") as f:
         f.write(b + "\n"); f.flush()
@@ -712,9 +836,35 @@ for b in blocks:
         subj = subprocess.run(["openssl", "x509", "-in", f.name, "-noout", "-subject"],
                               capture_output=True, text=True).stdout.strip()
     is_ca = "CA:TRUE" in text
-    (mid_f if is_ca else leaf_f).write(b + "\n")
-    info.append("%s  %s" % ("CA  " if is_ca else "leaf", subj))
-leaf_f.close(); mid_f.close()
+    if is_ca:
+        mids.append(b)
+        info.append("CA    %s" % subj)
+    else:
+        has_cs = "Code Signing" in text
+        has_ts = "Time Stamping" in text
+        leaves.append((has_cs, has_ts, b))
+        kind = "ts  " if (has_ts and not has_cs) else "leaf"
+        info.append("%s  %s" % (kind, subj))
+
+# Authenticode PKCS#7 에는 타임스탬프 응답자 리프가 함께 들어 있을 수 있다.
+# OpenSSL verify 는 파일의 첫 인증서만 검증하므로 코드서명 리프를 우선 선택한다.
+chosen_leaf = None
+for has_cs, has_ts, b in leaves:
+    if has_cs:
+        chosen_leaf = b; break
+if chosen_leaf is None:
+    for has_cs, has_ts, b in leaves:
+        if not has_ts:
+            chosen_leaf = b; break
+if chosen_leaf is None and leaves:
+    chosen_leaf = leaves[0][2]
+
+with open(leaf_path, "w") as leaf_f:
+    if chosen_leaf:
+        leaf_f.write(chosen_leaf + "\n")
+with open(mid_path, "w") as mid_f:
+    for b in mids:
+        mid_f.write(b + "\n")
 open(info_path, "w").write("\n".join(info) + "\n")
 print(len(blocks))
 PY
@@ -734,12 +884,35 @@ PY
         rm -rf "$tmp"; return
     fi
 
-    local args=(-CAfile "$CERTDIR/ca-certificates.crt" -untrusted "$tmp/mid.pem")
+    # Wine 은 DLL 내장 중간 인증서뿐 아니라 프리픽스 CA 저장소의 교차서명 G4 도 함께
+    # 써서 체인을 구성한다. 프리픽스에 실제로 설치돼 있을 때만 중간 인증서에 보탠다.
+    if [ -n "$pfx" ]; then
+        cross_pem="$(reg_cert_pem "$pfx" CA "$CROSS_G4")"
+        if [ -n "$cross_pem" ]; then
+            printf '%s\n' "$cross_pem" >> "$tmp/mid.pem"
+        fi
+    fi
+
+    local untrusted_args=()
+    if [ -s "$tmp/mid.pem" ]; then untrusted_args=(-untrusted "$tmp/mid.pem"); fi
+    local args=(-CAfile "$CERTDIR/ca-certificates.crt" "${untrusted_args[@]}")
     if openssl verify -help 2>&1 | grep -q -- '-show_chain'; then args+=(-show_chain); fi
     if verify_out="$(openssl verify "${args[@]}" "$tmp/leaf.pem" 2>&1)"; then rc=0; else rc=$?; fi
 
     if [ "$rc" -eq 0 ]; then
-        d_ok "실제 서명이 신뢰 목록으로 핀 루트까지 검증됨 / real signature verifies up to the pinned root"
+        # 신뢰 목록 통과만으로는 자체서명 G4(3단계)나 다른 루트에서 멈춘 경우를 거를 수
+        # 없다. 자체서명 G4가 제외돼 있고 실제로 핀 루트까지 닿는지 함께 확인한다.
+        local pinned_ok=0
+        if ! bundle_has "$CERTDIR/ca-certificates.crt" "$SELF_SIGNED_G4" \
+            && bundle_extract "$CERTDIR/ca-certificates.crt" "$PINNED_ROOT" > "$tmp/pinned.pem" 2>/dev/null \
+            && openssl verify -CAfile "$tmp/pinned.pem" "${untrusted_args[@]}" "$tmp/leaf.pem" >/dev/null 2>&1; then
+            pinned_ok=1
+        fi
+        if [ "$pinned_ok" -eq 1 ]; then
+            d_ok "실제 서명이 신뢰 목록으로 핀 루트까지 검증됨 / real signature verifies up to the pinned root"
+        else
+            d_bad "실제 서명이 핀 루트(DigiCert Assured ID Root CA)에 도달하지 않습니다 / real signature does NOT reach the pinned root"
+        fi
         if printf '%s' "$verify_out" | grep -q 'depth='; then
             printf '%s\n' "$verify_out" | grep 'depth=' | while IFS= read -r line; do d_info "$line"; done
         fi
@@ -802,6 +975,11 @@ cmd_doctor() {
         else
             d_bad "c_rehash 심볼릭 링크가 없습니다 / rehash layout missing  →  $SELF install"
         fi
+        if [ -e "$CERTDIR/244b5494.0" ]; then
+            d_ok "pressure-vessel 확인용 루트(244b5494.0) 존재 / pressure-vessel sentinel present"
+        else
+            d_bad "pressure-vessel 확인용 루트(244b5494.0)가 없습니다 / pressure-vessel sentinel missing  →  $SELF install"
+        fi
         if bundle_has "$CERTDIR/ca-certificates.crt" "$SELF_SIGNED_G4"; then
             d_bad "신뢰 목록에 자체서명 G4 가 남아 있습니다 / self-signed G4 still in the trust list"
         else
@@ -857,8 +1035,7 @@ cmd_doctor() {
 
     d_head "3. Wine 프리픽스 / Wine prefix"
     local pfx
-    pfx="$(cat "$STATE_DIR/prefix" 2>/dev/null || true)"
-    [ -n "$pfx" ] && [ -f "$pfx/system.reg" ] || pfx="$(resolve_prefix 2>/dev/null || true)"
+    pfx="$(target_prefix 2>/dev/null || true)"
     if [ -z "$pfx" ]; then
         d_bad "프리픽스를 찾지 못했습니다 / prefix not found  →  OW_PREFIX=... $SELF install"
     else
@@ -879,11 +1056,11 @@ cmd_doctor() {
         d_info "참고: system.reg 를 grep 하면 Software\\\\Wine\\\\HostImportedCertificates 에"
         d_info "      지문이 남아 있을 수 있습니다. Wine 내부 장부일 뿐 신뢰 저장소가 아닙니다."
         local dll
-        dll="$(find "$pfx" -maxdepth 8 -name gamescale64.dll -type f 2>/dev/null | head -1)"
+        dll="$(find "$pfx" -maxdepth 8 -name gamescale64.dll -type f -print -quit 2>/dev/null || true)"
         if [ -n "$dll" ]; then
             d_ok "gamescale64.dll: $dll"
             if [ -f "$CERTDIR/ca-certificates.crt" ]; then
-                check_dll_chain "$dll"
+                check_dll_chain "$dll" "$pfx"
             else
                 d_warn "신뢰 목록이 없어 실제 서명 검증은 건너뜁니다 / trust list missing, skipping real-signature check"
             fi
@@ -934,8 +1111,7 @@ cmd_run() {
     # 레지스트리를 wineserver 가 자기 메모리 상태로 덮어쓸 수 있으므로 그때는 건드리지
     # 않고 경고만 한다.
     if [ -z "$(live_sessions)" ]; then
-        local pfx; pfx="$(cat "$STATE_DIR/prefix" 2>/dev/null || true)"
-        [ -n "$pfx" ] && [ -f "$pfx/system.reg" ] || pfx="$(resolve_prefix)"
+        local pfx; pfx="$(target_prefix)"
         purge_self_signed_root "$pfx"
     fi
     warn_live_sessions
@@ -953,7 +1129,7 @@ cmd_run() {
 # 주의: 이 방식은 시스템 전체에 영향을 주며, Steam 런타임 컨테이너에는 효과가 없다.
 cmd_export_root() {
     local out="${1:-./DigiCert_Trusted_Root_G4_self_signed.pem}"
-    check_deps
+    check_deps openssl python3
     OW_SRC="$(host_bundle)" OW_OUT="$out" OW_WANT="$SELF_SIGNED_G4" python3 - <<'PY'
 import os, subprocess, tempfile
 src, out, want = os.environ["OW_SRC"], os.environ["OW_OUT"], os.environ["OW_WANT"]
@@ -982,8 +1158,7 @@ PY
 
 cmd_uninstall() {
     local pfx
-    pfx="$(cat "$STATE_DIR/prefix" 2>/dev/null || true)"
-    [ -n "$pfx" ] && [ -f "$pfx/system.reg" ] || pfx="$(resolve_prefix)"
+    pfx="$(target_prefix)"
     if pgrep -x wineserver >/dev/null 2>&1; then
         die "wineserver 가 실행 중입니다 / wineserver is running.
    게임·런처·Steam 을 종료한 뒤 다시 실행하세요."
@@ -1001,16 +1176,17 @@ cmd_uninstall() {
     echo "     Remember to remove the wrapper from your launcher's settings too."
 }
 
-case "${1:-}" in
-    install)     shift; cmd_install     "$@" ;;
-    status)      shift; cmd_status      "$@" ;;
-    doctor)      shift; cmd_doctor      "$@" ;;
-    run)         shift; cmd_run         "$@" ;;
-    uninstall)   shift; cmd_uninstall   "$@" ;;
-    export-root) shift; cmd_export_root "$@" ;;
-    *)
-        b="$(basename "$SELF")"
-        cat >&2 <<USAGE
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    case "${1:-}" in
+        install)     shift; cmd_install     "$@" ;;
+        status)      shift; cmd_status      "$@" ;;
+        doctor)      shift; cmd_doctor      "$@" ;;
+        run)         shift; cmd_run         "$@" ;;
+        uninstall)   shift; cmd_uninstall   "$@" ;;
+        export-root) shift; cmd_export_root "$@" ;;
+        *)
+            b="$(basename "$SELF")"
+            cat >&2 <<USAGE
 오버워치(넥슨) 리눅스 오류 0xE01300B0 해결
 Fix for Overwatch (Nexon KR) error 0xE01300B0 on Linux
 
@@ -1027,5 +1203,6 @@ Fix for Overwatch (Nexon KR) error 0xE01300B0 on Linux
 런처 설정에 넣을 전체 경로 / full path for launcher settings:
   $SELF
 USAGE
-        exit 2 ;;
-esac
+            exit 2 ;;
+    esac
+fi
