@@ -618,7 +618,8 @@ class OverwatchNexonFixTests(unittest.TestCase):
         locked.chmod(0o000)
         try:
             res = run_cmd([str(SCRIPT), "doctor"], env=env)
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            # 서명 없는 DLL 이라 실패 항목이 있다. 끝까지 진단한 뒤 1 로 끝나야 한다.
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("5. 환경 / environment", res.stdout)
             self.assertIn("pressure-vessel sentinel present", res.stdout)
         finally:
@@ -691,6 +692,138 @@ class OverwatchNexonFixTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual((pfx / "system.reg").read_text(encoding="utf-8").count(cross.strip()), 1)
 
+    def stub_pgrep(self):
+        # 호스트에 떠 있는 wineserver 와 무관하게
+        (self.bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (self.bin_dir / "pgrep").chmod(0o755)
+
+    def make_installed_prefix(self, pfx: Path):
+        """교차서명 인증서를 넣고 백업이 남은, install 직후와 같은 프리픽스."""
+        pfx.mkdir(parents=True)
+        (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        res = self.run_sourced(f'prepare_prefix "{pfx.resolve()}"')
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def has_cross_cert(self, pfx: Path):
+        return CROSS_G4 in (pfx / "system.reg").read_text(encoding="utf-8")
+
+    def test_uninstall_reverts_every_installed_prefix(self):
+        if not extract_host_self_signed_g4():
+            self.skipTest("host CA bundle does not contain self-signed G4")
+        self.stub_pgrep()
+        env = self.base_env()
+        prefixes = [self.root / "Prefix One", self.root / "Prefix Two"]
+        for pfx in prefixes:
+            pfx.mkdir()
+            (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+            res = run_cmd([str(SCRIPT), "install"], env=dict(env, OW_PREFIX=str(pfx)))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        for pfx in prefixes:
+            self.assertFalse(self.has_cross_cert(pfx), f"not reverted: {pfx}")
+        self.assertFalse((Path(env["XDG_DATA_HOME"]) / "overwatch-nexon-fix").exists())
+
+    def test_uninstall_reports_missing_and_keeps_it_for_retry(self):
+        self.stub_pgrep()
+        env = self.base_env()
+        state = Path(env["XDG_DATA_HOME"]) / "overwatch-nexon-fix"
+        gone, ok, locked = (self.root / n for n in ("gone", "ok", "locked"))
+        self.make_installed_prefix(ok)
+        self.make_installed_prefix(locked)
+        state.mkdir(parents=True)
+        (state / "prefixes").write_text(
+            "".join(f"{p.resolve()}\n" for p in (gone, locked, ok)), encoding="utf-8"
+        )
+        (locked / "system.reg").chmod(0o000)
+        try:
+            res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+        finally:
+            (locked / "system.reg").chmod(0o644)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertFalse(self.has_cross_cert(ok))
+        self.assertIn("partially removed", res.stderr)
+        self.assertNotIn("제거 완료", res.stdout)
+        kept = (state / "prefixes").read_text(encoding="utf-8").splitlines()
+        if os.geteuid() != 0:
+            self.assertEqual(kept, [str(gone.resolve()), str(locked.resolve())])
+            self.assertTrue(self.has_cross_cert(locked))
+
+    def test_uninstall_with_ow_prefix_keeps_the_other_record(self):
+        self.stub_pgrep()
+        env = self.base_env()
+        state = Path(env["XDG_DATA_HOME"]) / "overwatch-nexon-fix"
+        one, two = self.root / "one", self.root / "two"
+        self.make_installed_prefix(one)
+        self.make_installed_prefix(two)
+        state.mkdir(parents=True)
+        (state / "prefixes").write_text(f"{one.resolve()}\n{two.resolve()}\n", encoding="utf-8")
+
+        res = run_cmd([str(SCRIPT), "uninstall"], env=dict(env, OW_PREFIX=str(two)))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(self.has_cross_cert(two))
+        self.assertTrue(self.has_cross_cert(one))
+        self.assertIn(f"OW_PREFIX={one.resolve()} ", res.stderr)
+
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(self.has_cross_cert(one))
+        self.assertFalse(state.exists())
+
+    def test_uninstall_old_state_reports_unrecorded_prefix(self):
+        self.stub_pgrep()
+        env = self.base_env()
+        state = Path(env["XDG_DATA_HOME"]) / "overwatch-nexon-fix"
+        compat = Path(env["HOME"]) / ".local/share/Steam/steamapps/compatdata"
+        first, last = compat / "1" / "pfx", compat / "2" / "pfx"
+        for pfx in (first, last):
+            self.make_installed_prefix(pfx)
+            (pfx / "drive_c").mkdir()
+            (pfx / "drive_c" / "gamescale64.dll").write_bytes(b"MZ")
+        # 이전 버전의 상태: 마지막 프리픽스 하나만 저장돼 있다.
+        state.mkdir(parents=True)
+        (state / "prefix").write_text(f"{last.resolve()}\n", encoding="utf-8")
+
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(self.has_cross_cert(last))
+        self.assertTrue(self.has_cross_cert(first))
+        self.assertIn(f"OW_PREFIX={first.resolve()} ", res.stderr)
+
+    def test_install_over_old_state_keeps_previous_prefix(self):
+        if not extract_host_self_signed_g4():
+            self.skipTest("host CA bundle does not contain self-signed G4")
+        self.stub_pgrep()
+        env = self.base_env()
+        state = Path(env["XDG_DATA_HOME"]) / "overwatch-nexon-fix"
+        old, new = self.root / "old pfx", self.root / "new pfx"
+        self.make_installed_prefix(old)
+        state.mkdir(parents=True)
+        (state / "prefix").write_text(f"{old.resolve()}\n", encoding="utf-8")
+        new.mkdir()
+        (new / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+
+        res = run_cmd([str(SCRIPT), "install"], env=dict(env, OW_PREFIX=str(new)))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(self.has_cross_cert(new))
+        self.assertFalse(self.has_cross_cert(old), "prefix saved by the old version was forgotten")
+
+    def test_doctor_exit_status_ignores_warnings(self):
+        # 진단 항목 전부를 실제 환경 없이 통과시키기 어려워, 실패 집계만 바꿔 확인한다.
+        stubs = (
+            'check_deps() { :; }\n'
+            'host_bundle() { echo /dev/null; }\n'
+            'target_prefix() { :; }\n'
+            'live_sessions() { :; }\n'
+        )
+        res = self.run_sourced(stubs + 'd_bad() { d_warn "$@"; }\ncmd_doctor')
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        res = self.run_sourced(stubs + 'cmd_doctor')
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
     def test_printed_launch_command_survives_spaces_and_quotes(self):
         script_dir = self.root / "새 폴더 it's $HOME"
         script_dir.mkdir()
@@ -703,11 +836,20 @@ class OverwatchNexonFixTests(unittest.TestCase):
 
         res = run_cmd([str(copy), "status"], env=env)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        res_status = res.stdout
         printed = next(l for l in res.stdout.splitlines() if l.endswith(" run <command>"))
         command = printed.strip()[: -len(" run <command>")]
         res = run_cmd(["sh", "-c", f"printf '%s' {command}"], env=env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout, str(copy.resolve()))
+
+        # install·doctor 안내도 같은 방식으로 따옴표 처리한다.
+        hints = [l for l in res_status.splitlines() if l.endswith((" install", " doctor"))]
+        self.assertEqual(len(hints), 3, res_status)
+        for line in hints:
+            command, sub = line.split("→")[-1].strip().rsplit(" ", 1)
+            res = run_cmd(["sh", "-c", f"printf '%s' {command}"], env=env)
+            self.assertEqual(res.stdout, str(copy.resolve()), line)
 
 
 if __name__ == "__main__":

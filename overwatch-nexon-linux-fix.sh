@@ -284,6 +284,19 @@ target_prefix() {
     resolve_prefix
 }
 
+# install 한 프리픽스를 모두 기록한다. $STATE_DIR/prefix 는 마지막으로 설치한 곳이고,
+# $STATE_DIR/prefixes 는 전체 목록이다. 이전 버전이 남긴 상태에는 prefix 만 있다.
+recorded_prefixes() {
+    cat "$STATE_DIR/prefixes" "$STATE_DIR/prefix" 2>/dev/null | awk 'NF && !seen[$0]++' || true
+}
+
+record_prefix() {
+    local all
+    all="$({ recorded_prefixes; printf '%s\n' "$1"; } | awk '!seen[$0]++')"
+    printf '%s\n' "$all" > "$STATE_DIR/prefixes"
+    printf '%s\n' "$1" > "$STATE_DIR/prefix"
+}
+
 # ── 신뢰 목록 디렉토리 생성 ───────────────────────────────────────────────
 host_bundle() {
     local p
@@ -687,7 +700,7 @@ cmd_install() {
     mkdir -p "$STATE_DIR"
     local pfx; pfx="$(resolve_prefix)"
     msg "프리픽스 / prefix: $pfx"
-    echo "$pfx" > "$STATE_DIR/prefix"
+    record_prefix "$pfx"
     prepare_prefix "$pfx"
     build_certdir
     local self_cmd; self_cmd="$(shell_path "$SELF")"
@@ -735,7 +748,7 @@ cmd_status() {
     if cert_installed "$pfx"; then
         echo "교차서명 인증서 / cert   : 설치됨 installed ✓"
     else
-        echo "교차서명 인증서 / cert   : 없음 missing ✗   →  $SELF install"
+        echo "교차서명 인증서 / cert   : 없음 missing ✗   →  $(shell_path "$SELF") install"
     fi
     if [ -f "$CERTDIR/ca-certificates.crt" ]; then
         if bundle_has "$CERTDIR/ca-certificates.crt" "$SELF_SIGNED_G4"; then
@@ -744,14 +757,14 @@ cmd_status() {
             echo "신뢰 목록 / trust list   : 정상 ok ✓ ($(ls "$CERTDIR" | wc -l) files)"
         fi
     else
-        echo "신뢰 목록 / trust list   : 없음 missing ✗   →  $SELF install"
+        echo "신뢰 목록 / trust list   : 없음 missing ✗   →  $(shell_path "$SELF") install"
     fi
     echo
     echo "실행 래퍼 / launch wrapper:"
     echo "  $(shell_path "$SELF") run <command>"
     echo
     echo "자세한 진단 / full diagnostics:"
-    echo "  $SELF doctor"
+    echo "  $(shell_path "$SELF") doctor"
 }
 
 # Wine 이 호스트 인증서를 찾는 경로들 (dlls/crypt32/unixlib.c: CRYPT_knownLocations).
@@ -1159,8 +1172,8 @@ cmd_doctor() {
         echo "       grep -n 'c06d007e' \$HOME/steam-*.log"
     else
         warn "$DOCTOR_FAIL 개 항목이 실패했습니다 / $DOCTOR_FAIL check(s) failed."
+        return 1
     fi
-    return 0
 }
 
 cmd_run() {
@@ -1221,25 +1234,82 @@ PY
     echo "     See the README for how to blacklist it system-wide."
 }
 
+# 프리픽스 하나를 되돌린다. 되돌리지 못해 나중에 다시 시도해야 하면 1.
+uninstall_prefix() {
+    local pfx="$1"
+    if [ ! -f "$pfx/system.reg" ] || [ ! -r "$pfx/system.reg" ]; then
+        warn "되돌리지 못함 (없거나 접근할 수 없음) / not reverted (missing or inaccessible): $pfx"
+        return 1
+    fi
+    if [ -f "$pfx/system.reg.bak-overwatch-nexon-fix" ]; then
+        if ! revert_cert_entries "$pfx"; then
+            warn "되돌리지 못함 (복원 실패) / not reverted (restore failed): $pfx"
+            return 1
+        fi
+        msg "프리픽스의 인증서 항목 복원 / prefix certificate entries restored: $pfx"
+    else
+        warn "백업이 없어 레지스트리는 그대로 둡니다 (교차서명 인증서는 무해합니다)
+   No backup found; leaving the registry as is (the certificate is harmless): $pfx"
+    fi
+}
+
+# 이전 버전은 마지막 프리픽스만 저장했으므로, 그 전에 설치한 곳은 기록에 없다.
+# 백업 파일과 교차서명 인증서가 둘 다 남은 프리픽스를 찾아 알려 준다 (건드리지는 않는다).
+# $1: 이번에 이미 다룬 프리픽스 목록 (줄 단위)
+report_unrecorded_prefixes() {
+    local handled="$1" p
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        printf '%s\n' "$handled" | grep -qxF -- "$p" && continue
+        [ -f "$p/system.reg.bak-overwatch-nexon-fix" ] && cert_installed "$p" || continue
+        warn "기록에 없지만 설치 흔적이 남은 프리픽스 / unrecorded prefix still has the fix: $p
+     OW_PREFIX=$(shell_path "$p") $(shell_path "$SELF") uninstall"
+    done < <(find_prefixes 2>/dev/null || true)
+}
+
 cmd_uninstall() {
-    local pfx
-    pfx="$(target_prefix)"
+    local targets recorded p failed="" others="" remaining
+    recorded="$(recorded_prefixes)"
+    # OW_PREFIX 가 있으면 그곳만, 없으면 기록된 모든 프리픽스를 되돌린다.
+    if [ -n "${OW_PREFIX:-}" ] || [ -z "$recorded" ]; then
+        targets="$(resolve_prefix)"
+        others="$(printf '%s\n' "$recorded" | grep -vxF -- "$targets" || true)"
+    else
+        targets="$recorded"
+    fi
     if pgrep -x wineserver >/dev/null 2>&1; then
         die "wineserver 가 실행 중입니다 / wineserver is running.
    게임·런처·Steam 을 종료한 뒤 다시 실행하세요."
     fi
-    if [ -f "$pfx/system.reg.bak-overwatch-nexon-fix" ]; then
-        check_deps python3
-        revert_cert_entries "$pfx"
-        msg "프리픽스의 인증서 항목 복원 / prefix certificate entries restored"
+    check_deps python3
+    while IFS= read -r p; do
+        uninstall_prefix "$p" || failed="${failed:+$failed$'\n'}$p"
+    done <<<"$targets"
+
+    report_unrecorded_prefixes "$targets"$'\n'"$others"
+
+    remaining="$(printf '%s\n%s\n' "$failed" "$others" | grep . || true)"
+    if [ -z "$remaining" ]; then
+        rm -rf "$STATE_DIR"
+        msg "제거 완료 / removed."
     else
-        warn "백업이 없어 레지스트리는 그대로 둡니다 (교차서명 인증서는 무해합니다)
-   No backup found; leaving the registry as is (the certificate is harmless)."
+        # 남은 곳의 기록을 지우면 다음 uninstall 이 찾지 못하므로 상태를 남긴다.
+        mkdir -p "$STATE_DIR"
+        printf '%s\n' "$remaining" > "$STATE_DIR/prefixes"
+        printf '%s\n' "$remaining" | head -n 1 > "$STATE_DIR/prefix"
+        warn "일부만 제거했습니다. 아직 되돌리지 않은 프리픽스 / partially removed; still not reverted:"
+        while IFS= read -r p; do
+            echo "     OW_PREFIX=$(shell_path "$p") $(shell_path "$SELF") uninstall" >&2
+        done <<<"$remaining"
+        echo "     신뢰 목록과 기록은 남겨 두었습니다 / trust list and records were kept: $STATE_DIR" >&2
+        if [ -n "$failed" ]; then
+            echo "     원인을 해결한 뒤 uninstall 을 다시 실행하세요. 이미 지운 프리픽스라면 위 기록 디렉토리를 삭제하면 됩니다." >&2
+            echo "     Fix the cause and run uninstall again. If you deleted that prefix, remove the state directory above." >&2
+        fi
     fi
-    rm -rf "$STATE_DIR"
-    msg "제거 완료 / removed."
     echo "     런처의 실행 옵션/래퍼 설정에서도 이 스크립트를 지워 주세요."
     echo "     Remember to remove the wrapper from your launcher's settings too."
+    [ -z "$failed" ]
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
