@@ -255,7 +255,7 @@ resolve_prefix() {
      · 프리픽스가 홈 디렉토리 밖(외장 드라이브 등)에 있지는 않은지
 
    직접 지정하려면 OW_PREFIX 로 프리픽스 경로를 넘기세요. 예:
-     OW_PREFIX=~/Games/battlenet $SELF install
+     OW_PREFIX=~/Games/battlenet $(shell_path "$SELF") install
 
    프리픽스는 system.reg 파일이 들어 있는 디렉토리입니다. 이렇게 찾을 수 있습니다:
      find ~ -name gamescale64.dll 2>/dev/null"
@@ -284,17 +284,59 @@ target_prefix() {
     resolve_prefix
 }
 
-# install 한 프리픽스를 모두 기록한다. $STATE_DIR/prefix 는 마지막으로 설치한 곳이고,
-# $STATE_DIR/prefixes 는 전체 목록이다. 이전 버전이 남긴 상태에는 prefix 만 있다.
-recorded_prefixes() {
-    cat "$STATE_DIR/prefixes" "$STATE_DIR/prefix" 2>/dev/null | awk 'NF && !seen[$0]++' || true
+# install 한 프리픽스를 모두 기록한다. $STATE_DIR/prefix 는 마지막으로 설치한 곳 하나이고,
+# $STATE_DIR/prefixes 는 설치 순서대로 적은 전체 목록이다. 경로에는 줄바꿈이나 UTF-8 이
+# 아닌 바이트가 들어 있을 수 있어 목록은 NUL 로 구분하고 C 로캘로 읽는다.
+# 이전 버전이 남긴 상태에는 prefix 만 있으며, 파일 내용 전체가 경로 하나다.
+RECORDS=()
+
+# $1 이 나머지 인자 중에 있는지
+in_list() {
+    local want="$1" item
+    shift
+    for item in "$@"; do
+        [[ "$item" == "$want" ]] && return 0
+    done
+    return 1
+}
+
+load_records() {
+    local p
+    RECORDS=()
+    if [ -r "$STATE_DIR/prefixes" ]; then
+        while IFS= LC_ALL=C read -r -d '' p; do
+            RECORDS+=("$p")
+        done < "$STATE_DIR/prefixes"
+    fi
+    p="$(cat "$STATE_DIR/prefix" 2>/dev/null || true)"
+    if [ -n "$p" ] && ! in_list "$p" "${RECORDS[@]}"; then RECORDS+=("$p"); fi
+}
+
+# $1: 마지막으로 설치한 곳, 나머지: 전체 목록
+save_records() {
+    local last="$1"
+    shift
+    printf '%s\0' "$@" > "$STATE_DIR/prefixes"
+    printf '%s\n' "$last" > "$STATE_DIR/prefix"
 }
 
 record_prefix() {
-    local all
-    all="$({ recorded_prefixes; printf '%s\n' "$1"; } | awk '!seen[$0]++')"
-    printf '%s\n' "$all" > "$STATE_DIR/prefixes"
-    printf '%s\n' "$1" > "$STATE_DIR/prefix"
+    local p list=()
+    load_records
+    for p in "${RECORDS[@]}"; do
+        [[ "$p" == "$1" ]] || list+=("$p")
+    done
+    save_records "$1" "${list[@]}" "$1"
+}
+
+# 기록을 주어진 목록(비어 있지 않음)으로 줄인다. 마지막 설치 기록은 목록에 남아 있으면
+# 그대로 두고, 없으면 남은 곳 중 가장 나중에 설치한 곳으로 한다.
+keep_records() {
+    local last
+    last="$(cat "$STATE_DIR/prefix" 2>/dev/null || true)"
+    in_list "$last" "$@" || last="${*: -1}"
+    mkdir -p "$STATE_DIR"
+    save_records "$last" "$@"
 }
 
 # ── 신뢰 목록 디렉토리 생성 ───────────────────────────────────────────────
@@ -441,8 +483,9 @@ PY
 # 출력한다. 키 이름만 grep 하면 Blob 이 깨져 있어도 "설치됨"으로 보이기 때문에 값까지
 # 확인한다.
 #   $1 프리픽스   $2 저장소 (CA | Root | Disallowed)   $3 지문   $4 모드 (sha1 | pem)
+#   $5 레지스트리 파일 이름 (기본 system.reg)
 _reg_cert_extract() {
-    OW_REG="$1/system.reg" OW_STORE="$2" OW_THUMB="$3" OW_MODE="$4" python3 - <<'PY' 2>/dev/null || true
+    OW_REG="$1/${5:-system.reg}" OW_STORE="$2" OW_THUMB="$3" OW_MODE="$4" python3 - <<'PY' 2>/dev/null || true
 import base64, hashlib, os, struct, textwrap
 reg = os.environ["OW_REG"]
 head = ("[Software\\\\Microsoft\\\\SystemCertificates\\\\%s\\\\Certificates\\\\%s]" % (
@@ -686,6 +729,7 @@ PY
 # 안내 문구의 실행 명령은 셸(Steam 실행 옵션, Lutris, 터미널)에 그대로 붙여 넣는다.
 # 경로에 공백이나 셸 특수문자가 있으면 따옴표로 감싼다.
 shell_path() {
+    local LC_ALL=C
     local special='[][[:space:]"'\''\\$`&;|<>()*?#!{}]' q="'\\''"
     if [[ "$1" =~ $special ]]; then
         printf "'%s'" "${1//\'/$q}"
@@ -1033,7 +1077,7 @@ cmd_doctor() {
     local src; src="$(host_bundle)"
     d_ok "시스템 CA 번들 / system bundle: $src"
     if [ ! -f "$CERTDIR/ca-certificates.crt" ]; then
-        d_bad "신뢰 목록이 없습니다 / trust list not built  →  $SELF install"
+        d_bad "신뢰 목록이 없습니다 / trust list not built  →  $(shell_path "$SELF") install"
     else
         local stamp cur
         stamp="$(cat "$CERTDIR/.built-from" 2>/dev/null || true)"
@@ -1051,12 +1095,12 @@ cmd_doctor() {
         if [ "$(find "$CERTDIR" -maxdepth 1 -name '*.0' | wc -l)" -gt 0 ]; then
             d_ok "c_rehash 레이아웃 존재 / rehash symlinks present"
         else
-            d_bad "c_rehash 심볼릭 링크가 없습니다 / rehash layout missing  →  $SELF install"
+            d_bad "c_rehash 심볼릭 링크가 없습니다 / rehash layout missing  →  $(shell_path "$SELF") install"
         fi
         if [ -e "$CERTDIR/244b5494.0" ]; then
             d_ok "pressure-vessel 확인용 루트(244b5494.0) 존재 / pressure-vessel sentinel present"
         else
-            d_bad "pressure-vessel 확인용 루트(244b5494.0)가 없습니다 / pressure-vessel sentinel missing  →  $SELF install"
+            d_bad "pressure-vessel 확인용 루트(244b5494.0)가 없습니다 / pressure-vessel sentinel missing  →  $(shell_path "$SELF") install"
         fi
         if bundle_has "$CERTDIR/ca-certificates.crt" "$SELF_SIGNED_G4"; then
             d_bad "신뢰 목록에 자체서명 G4 가 남아 있습니다 / self-signed G4 still in the trust list"
@@ -1066,7 +1110,7 @@ cmd_doctor() {
         if bundle_has "$CERTDIR/ca-certificates.crt" "$PINNED_ROOT"; then
             d_ok "핀 대상 루트 DigiCert Assured ID Root CA 있음 / pinned root present"
         else
-            d_bad "핀 대상 루트가 없습니다 / pinned root missing  →  $SELF install"
+            d_bad "핀 대상 루트가 없습니다 / pinned root missing  →  $(shell_path "$SELF") install"
             d_info "이게 없으면 체인이 올라갈 앵커가 없어 픽스가 동작할 수 없습니다"
         fi
         # 교차인증서가 실제로 핀 루트까지 검증되는지 — 이 픽스의 핵심을 그대로 확인한다.
@@ -1115,7 +1159,7 @@ cmd_doctor() {
     local pfx
     pfx="$(target_prefix 2>/dev/null || true)"
     if [ -z "$pfx" ]; then
-        d_bad "프리픽스를 찾지 못했습니다 / prefix not found  →  OW_PREFIX=... $SELF install"
+        d_bad "프리픽스를 찾지 못했습니다 / prefix not found  →  OW_PREFIX=... $(shell_path "$SELF") install"
     else
         d_ok "프리픽스 / prefix: $pfx"
         if cert_installed "$pfx"; then
@@ -1123,11 +1167,11 @@ cmd_doctor() {
         elif [ -n "$(reg_cert_sha1 "$pfx" CA "$CROSS_G4")" ]; then
             d_bad "CA 저장소의 Blob 이 교차서명 인증서가 아닙니다 / stored blob is not the expected cert"
         else
-            d_bad "교차서명 인증서가 없습니다 / cross-certificate missing  →  $SELF install"
+            d_bad "교차서명 인증서가 없습니다 / cross-certificate missing  →  $(shell_path "$SELF") install"
         fi
         if self_signed_root_present "$pfx"; then
             d_bad "프리픽스 Root 에 자체서명 G4 가 남아 있습니다 / self-signed G4 still in the prefix Root store"
-            d_info "체인이 여기서 끝나 픽스가 무효화됩니다  →  $SELF install"
+            d_info "체인이 여기서 끝나 픽스가 무효화됩니다  →  $(shell_path "$SELF") install"
         else
             d_ok "프리픽스 Root 에 자체서명 G4 없음 / self-signed G4 absent from the prefix Root store"
         fi
@@ -1255,61 +1299,100 @@ uninstall_prefix() {
 
 # 이전 버전은 마지막 프리픽스만 저장했으므로, 그 전에 설치한 곳은 기록에 없다.
 # 백업 파일과 교차서명 인증서가 둘 다 남은 프리픽스를 찾아 알려 준다 (건드리지는 않는다).
-# $1: 이번에 이미 다룬 프리픽스 목록 (줄 단위)
+# 백업에도 그 인증서가 있으면 설치 전부터 있던 것이므로 알리지 않는다.
+# 인자: 이번에 이미 다룬 프리픽스
 report_unrecorded_prefixes() {
-    local handled="$1" p
-    while IFS= read -r p; do
+    local p
+    while IFS= LC_ALL=C read -r p; do
         [ -n "$p" ] || continue
-        printf '%s\n' "$handled" | grep -qxF -- "$p" && continue
+        in_list "$p" "$@" && continue
         [ -f "$p/system.reg.bak-overwatch-nexon-fix" ] && cert_installed "$p" || continue
+        [ "$(_reg_cert_extract "$p" CA "$CROSS_G4" sha1 system.reg.bak-overwatch-nexon-fix)" != "$CROSS_G4" ] \
+            || continue
         warn "기록에 없지만 설치 흔적이 남은 프리픽스 / unrecorded prefix still has the fix: $p
      OW_PREFIX=$(shell_path "$p") $(shell_path "$SELF") uninstall"
     done < <(find_prefixes 2>/dev/null || true)
 }
 
 cmd_uninstall() {
-    local targets recorded p failed="" others="" remaining
-    recorded="$(recorded_prefixes)"
+    local p t targets=() others=() failed=() remaining=()
+    load_records
     # OW_PREFIX 가 있으면 그곳만, 없으면 기록된 모든 프리픽스를 되돌린다.
-    if [ -n "${OW_PREFIX:-}" ] || [ -z "$recorded" ]; then
-        targets="$(resolve_prefix)"
-        others="$(printf '%s\n' "$recorded" | grep -vxF -- "$targets" || true)"
+    if [ -n "${OW_PREFIX:-}" ] || [ ${#RECORDS[@]} -eq 0 ]; then
+        t="$(resolve_prefix)"
+        targets=("$t")
+        for p in "${RECORDS[@]}"; do
+            # -ef: 설치 뒤에 링크로 바뀐 경로도 같은 프리픽스로 본다.
+            [[ "$p" == "$t" || "$p" -ef "$t" ]] || others+=("$p")
+        done
     else
-        targets="$recorded"
+        targets=("${RECORDS[@]}")
     fi
     if pgrep -x wineserver >/dev/null 2>&1; then
         die "wineserver 가 실행 중입니다 / wineserver is running.
    게임·런처·Steam 을 종료한 뒤 다시 실행하세요."
     fi
     check_deps python3
-    while IFS= read -r p; do
-        uninstall_prefix "$p" || failed="${failed:+$failed$'\n'}$p"
-    done <<<"$targets"
+    for p in "${targets[@]}"; do
+        uninstall_prefix "$p" || failed+=("$p")
+    done
 
-    report_unrecorded_prefixes "$targets"$'\n'"$others"
+    report_unrecorded_prefixes "${targets[@]}" "${others[@]}"
 
-    remaining="$(printf '%s\n%s\n' "$failed" "$others" | grep . || true)"
-    if [ -z "$remaining" ]; then
+    # 설치 순서를 유지한다. 기록에 없던 실패 대상은 앞에 둔다.
+    for p in "${failed[@]}"; do
+        in_list "$p" "${RECORDS[@]}" || remaining+=("$p")
+    done
+    for p in "${RECORDS[@]}"; do
+        if in_list "$p" "${failed[@]}" "${others[@]}"; then remaining+=("$p"); fi
+    done
+
+    if [ ${#remaining[@]} -eq 0 ]; then
         rm -rf "$STATE_DIR"
         msg "제거 완료 / removed."
     else
         # 남은 곳의 기록을 지우면 다음 uninstall 이 찾지 못하므로 상태를 남긴다.
-        mkdir -p "$STATE_DIR"
-        printf '%s\n' "$remaining" > "$STATE_DIR/prefixes"
-        printf '%s\n' "$remaining" | head -n 1 > "$STATE_DIR/prefix"
+        keep_records "${remaining[@]}"
         warn "일부만 제거했습니다. 아직 되돌리지 않은 프리픽스 / partially removed; still not reverted:"
-        while IFS= read -r p; do
-            echo "     OW_PREFIX=$(shell_path "$p") $(shell_path "$SELF") uninstall" >&2
-        done <<<"$remaining"
+        for p in "${remaining[@]}"; do
+            echo "   · $p" >&2
+            if [ -f "$p/system.reg" ] && [ -r "$p/system.reg" ]; then
+                echo "     OW_PREFIX=$(shell_path "$p") $(shell_path "$SELF") uninstall" >&2
+            else
+                echo "     없거나 접근할 수 없습니다. 다시 접근할 수 있게 한 뒤 uninstall 하거나, 옮겼거나 지웠다면 기록만 지우세요:" >&2
+                echo "     Missing or inaccessible. Restore access and uninstall, or if it was moved or deleted, drop its record:" >&2
+                echo "     $(shell_path "$SELF") forget $(shell_path "$p")" >&2
+            fi
+        done
         echo "     신뢰 목록과 기록은 남겨 두었습니다 / trust list and records were kept: $STATE_DIR" >&2
-        if [ -n "$failed" ]; then
-            echo "     원인을 해결한 뒤 uninstall 을 다시 실행하세요. 이미 지운 프리픽스라면 위 기록 디렉토리를 삭제하면 됩니다." >&2
-            echo "     Fix the cause and run uninstall again. If you deleted that prefix, remove the state directory above." >&2
-        fi
     fi
     echo "     런처의 실행 옵션/래퍼 설정에서도 이 스크립트를 지워 주세요."
     echo "     Remember to remove the wrapper from your launcher's settings too."
-    [ -z "$failed" ]
+    [ ${#failed[@]} -eq 0 ]
+}
+
+# 옮겼거나 지운 프리픽스의 기록 하나만 지운다. 프리픽스는 건드리지 않는다.
+cmd_forget() {
+    [ $# -eq 1 ] && [ -n "$1" ] || die "기록을 지울 프리픽스 경로 하나를 주세요 / usage: forget <prefix>"
+    local want="$1" p rest=()
+    load_records
+    in_list "$want" "${RECORDS[@]}" || want="$(readlink -m -- "$want")"
+    in_list "$want" "${RECORDS[@]}" || die "기록에 없는 경로입니다 / not a recorded prefix: $1"
+    for p in "${RECORDS[@]}"; do
+        [[ "$p" == "$want" ]] || rest+=("$p")
+    done
+    if [ ${#rest[@]} -eq 0 ]; then
+        rm -rf "$STATE_DIR"
+    else
+        keep_records "${rest[@]}"
+    fi
+    warn "기록만 지웠습니다. 이 프리픽스는 되돌리지 않았습니다.
+   Record removed only; this prefix was NOT reverted: $want
+   다시 접근할 수 있게 되면 / if it becomes accessible again:
+     OW_PREFIX=$(shell_path "$want") $(shell_path "$SELF") uninstall"
+    if [ ${#rest[@]} -eq 0 ]; then
+        msg "남은 기록이 없어 신뢰 목록도 지웠습니다 / no records left; trust list removed too."
+    fi
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
@@ -1319,6 +1402,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
         doctor)      shift; cmd_doctor      "$@" ;;
         run)         shift; cmd_run         "$@" ;;
         uninstall)   shift; cmd_uninstall   "$@" ;;
+        forget)      shift; cmd_forget      "$@" ;;
         export-root) shift; cmd_export_root "$@" ;;
         *)
             b="$(basename "$SELF")"
@@ -1331,6 +1415,7 @@ Fix for Overwatch (Nexon KR) error 0xE01300B0 on Linux
   $b doctor        정밀 진단 / full diagnostics (문제가 생기면 이것부터)
   $b run <cmd>     래퍼로 게임 실행 / launch through the wrapper
   $b uninstall     되돌리기 / revert
+  $b forget <pfx>  옮겼거나 지운 프리픽스의 기록만 삭제 / drop the record of a moved or deleted prefix
   $b export-root   자체서명 G4 인증서 추출 / export the self-signed root (see README)
 
 프리픽스를 직접 지정하려면 / to pick the prefix manually:

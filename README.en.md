@@ -302,6 +302,18 @@ prefix, so earlier ones are just reported when auto-detection finds them; revert
 with the printed command. Prefixes outside the searched locations are not reported, so
 pass them with `OW_PREFIX` yourself.
 
+If you moved or deleted a prefix, the record of the old path remains and `uninstall`
+keeps failing. Revert a moved prefix with `OW_PREFIX=/new/path ... uninstall`, then drop
+the old record:
+
+```bash
+./overwatch-nexon-linux-fix.sh forget /old/prefix/path
+```
+
+`forget` removes only that record; it does not revert the prefix. If the prefix is just
+temporarily inaccessible, such as on an external drive, reconnect it and run `uninstall`
+instead. Dropping the last record also removes the trust list.
+
 **Remember to remove the wrapper from your launcher's settings too.**
 
 ## What the script actually does
