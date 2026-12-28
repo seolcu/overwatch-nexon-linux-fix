@@ -1,0 +1,650 @@
+#!/usr/bin/env python3
+"""Offline regression tests for overwatch-nexon-linux-fix.sh."""
+
+import base64
+import hashlib
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = REPO_ROOT / "overwatch-nexon-linux-fix.sh"
+
+SELF_SIGNED_G4 = "DDFB16CD4931C973A2037D3FC83A4D7D775D05E4"
+CROSS_G4 = "A99D5B79E9F1CDA59CDAB6373169D5353F5874C6"
+PINNED_ROOT = "0563B8630D62D75ABBC8AB1E4BDFB5A899B24D43"
+
+
+def run_cmd(cmd, env=None, cwd=None, check=False):
+    return subprocess.run(
+        cmd,
+        env=env,
+        cwd=cwd,
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def cert_sha1_from_pem(pem_text):
+    body = "".join(
+        line.strip()
+        for line in pem_text.splitlines()
+        if line.strip() and not line.startswith("-----")
+    )
+    return hashlib.sha1(base64.b64decode(body)).hexdigest().upper()
+
+
+def pem_to_der(pem_text):
+    body = "".join(
+        line.strip()
+        for line in pem_text.splitlines()
+        if line.strip() and not line.startswith("-----")
+    )
+    return base64.b64decode(body)
+
+
+def format_wine_reg_cert_section(store, thumb, der_bytes, *, lower_header=False, crlf=False):
+    sha1 = hashlib.sha1(der_bytes).digest()
+    blob = struct.pack("<III", 3, 1, len(sha1)) + sha1
+    blob += struct.pack("<III", 32, 1, len(der_bytes)) + der_bytes
+    hexs = ["%02x" % b for b in blob]
+    blob_key = '"blob"=hex:' if lower_header else '"Blob"=hex:'
+    lines, cur = [], blob_key
+    for i, h in enumerate(hexs):
+        piece = h + ("," if i < len(hexs) - 1 else "")
+        if len(cur) + len(piece) > 76:
+            lines.append(cur + "\\")
+            cur = "  "
+        cur += piece
+    lines.append(cur)
+    key = f"Software\\\\Microsoft\\\\SystemCertificates\\\\{store}\\\\Certificates\\\\{thumb}"
+    if lower_header:
+        key = key.lower()
+    nl = "\r\n" if crlf else "\n"
+    return f"[{key}] 1700000000{nl}#time=1da000000000000{nl}" + nl.join(lines) + nl
+
+
+def build_minimal_signed_pe(pkcs7_der: bytes | None) -> bytes:
+    """Build a minimal valid PE32+ binary optionally carrying a WIN_CERTIFICATE."""
+    e_lfanew = 0x80
+    dd_off = e_lfanew + 24 + 112  # PE32+ DataDirectory start
+    sec_entry_off = dd_off + 4 * 8  # IMAGE_DIRECTORY_ENTRY_SECURITY (index 4)
+    header_size = 0x200
+    buf = bytearray(header_size)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, e_lfanew)
+    buf[e_lfanew : e_lfanew + 4] = b"PE\0\0"
+    struct.pack_into("<H", buf, e_lfanew + 24, 0x20B)  # PE32+
+    if pkcs7_der is not None:
+        win_cert_len = 8 + len(pkcs7_der)
+        win_cert = struct.pack("<IHH", win_cert_len, 0x0200, 0x0002) + pkcs7_der
+        sec_off = len(buf)
+        struct.pack_into("<II", buf, sec_entry_off, sec_off, len(win_cert))
+        buf.extend(win_cert)
+    return bytes(buf)
+
+
+def make_stub_bwrap(bin_dir: Path, log_path: Path | None = None) -> Path:
+    """Create a stub bwrap executable that logs invocations and runs the wrapped command."""
+    bwrap = bin_dir / "bwrap"
+    log_line = f'printf "%s\\n" "$*" >> "{log_path}"\n' if log_path else ""
+    bwrap.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'if [ "${1:-}" = "--version" ]; then echo "bubblewrap 0.9.0-stub"; exit 0; fi\n'
+        f"{log_line}"
+        'while [ $# -gt 0 ]; do\n'
+        '    if [ "$1" = "--" ]; then shift; break; fi\n'
+        "    shift\n"
+        "done\n"
+        'exec "$@"\n',
+        encoding="utf-8",
+    )
+    bwrap.chmod(0o755)
+    return bwrap
+
+
+def extract_host_self_signed_g4() -> str:
+    """Extract the real self-signed G4 cert from the host CA bundle if present."""
+    for path in (
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+    ):
+        if os.path.isfile(path) and os.access(path, os.R_OK):
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+            for m in re.finditer(
+                r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+                text,
+                re.S,
+            ):
+                if cert_sha1_from_pem(m.group(0)) == SELF_SIGNED_G4:
+                    return m.group(0) + "\n"
+    return ""
+
+
+class OverwatchNexonFixTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.bwrap_log = self.root / "bwrap.log"
+        make_stub_bwrap(self.bin_dir, self.bwrap_log)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def base_env(self, home: Path | None = None, xdg_data: Path | None = None):
+        env = os.environ.copy()
+        env["HOME"] = str(home or (self.root / "home"))
+        env["XDG_DATA_HOME"] = str(xdg_data or (self.root / "xdg-data"))
+        env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
+        env.pop("OW_PREFIX", None)
+        env.pop("WINEPREFIX", None)
+        return env
+
+    def run_sourced(self, bash_snippet: str, env=None):
+        full = f'source "{SCRIPT}"\n{bash_snippet}\n'
+        return run_cmd(["bash", "-euo", "pipefail", "-c", full], env=env or self.base_env())
+
+    def test_bash_syntax(self):
+        res = run_cmd(["bash", "-n", str(SCRIPT)])
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_registry_install_idempotent_and_repairs_corrupted_blob(self):
+        pfx = self.root / "prefix with spaces"
+        pfx.mkdir()
+        reg = pfx / "system.reg"
+        reg.write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        reg.chmod(0o640)
+
+        env = self.base_env()
+        # First install
+        res = self.run_sourced(f'prepare_prefix "{pfx}"', env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(stat.S_IMODE(reg.stat().st_mode), 0o640)
+
+        res = self.run_sourced(f'reg_cert_sha1 "{pfx}" CA "$CROSS_G4"', env=env)
+        self.assertEqual(res.stdout.strip(), CROSS_G4)
+
+        res = self.run_sourced(f'reg_cert_pem "{pfx}" CA "$CROSS_G4"', env=env)
+        self.assertIn("-----BEGIN CERTIFICATE-----", res.stdout)
+        self.assertEqual(cert_sha1_from_pem(res.stdout), CROSS_G4)
+
+        # Second call is a clean no-op
+        res = self.run_sourced(f'prepare_prefix "{pfx}"', env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("already prepared", res.stdout)
+
+        # Corrupt existing CA section blob with bogus cert bytes; install_cert must replace, not duplicate
+        bogus_section = format_wine_reg_cert_section("CA", CROSS_G4, b"not-the-cross-cert")
+        reg.write_text("WINE REGISTRY Version 2\n\n" + bogus_section, encoding="utf-8")
+
+        res = self.run_sourced(f'cert_installed "{pfx}"', env=env)
+        self.assertNotEqual(res.returncode, 0)
+
+        res = self.run_sourced(f'prepare_prefix "{pfx}"', env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        res = self.run_sourced(f'cert_installed "{pfx}"', env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        text = reg.read_text(encoding="utf-8")
+        headers = re.findall(
+            rf"^\[Software\\\\Microsoft\\\\SystemCertificates\\\\CA\\\\Certificates\\\\{CROSS_G4}\]",
+            text,
+            re.M | re.I,
+        )
+        self.assertEqual(len(headers), 1, f"expected 1 CA section, got {len(headers)}")
+
+    def test_registry_crlf_and_case_insensitive_purge(self):
+        pfx = self.root / "crlf-prefix"
+        pfx.mkdir()
+        # Generate a throwaway cert and override SELF_SIGNED_G4 in the sourced test
+        run_cmd(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(self.root / "k.key"),
+                "-out", str(self.root / "g4.pem"),
+                "-days", "1", "-subj", "/CN=Fake Self-Signed G4",
+            ],
+            check=True,
+        )
+        der = pem_to_der((self.root / "g4.pem").read_text(encoding="utf-8"))
+        thumb = hashlib.sha1(der).hexdigest().upper()
+
+        section = format_wine_reg_cert_section("ROOT", thumb, der, lower_header=True, crlf=True)
+        bookkeeping = (
+            "[Software\\\\Wine\\\\HostImportedCertificates] 1700000000\r\n"
+            f'"{thumb}"=dword:00000001\r\n'
+        )
+        reg = pfx / "system.reg"
+        reg.write_bytes(("WINE REGISTRY Version 2\r\n\r\n" + section + "\r\n" + bookkeeping).encode())
+
+        env = self.base_env()
+        res = self.run_sourced(
+            f'SELF_SIGNED_G4="{thumb}"\n'
+            f'self_signed_root_present "{pfx}"\n'
+            f'purge_self_signed_root "{pfx}"\n'
+            f'if self_signed_root_present "{pfx}"; then exit 99; fi\n',
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        remaining = reg.read_text(encoding="utf-8")
+        self.assertIn("HostImportedCertificates", remaining)
+        self.assertNotIn(f"root\\\\certificates\\\\{thumb.lower()}", remaining.lower())
+
+    def test_build_certdir_atomic_and_cache_validation(self):
+        g4_pem = extract_host_self_signed_g4()
+        if not g4_pem:
+            self.skipTest("host CA bundle does not contain self-signed G4")
+
+        good_bundle = self.root / "good-bundle.pem"
+        good_bundle.write_text(g4_pem, encoding="utf-8")
+
+        bad_bundle = self.root / "bad-bundle.pem"
+        run_cmd(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(self.root / "other.key"),
+                "-out", str(bad_bundle),
+                "-days", "1", "-subj", "/CN=Unrelated Root",
+            ],
+            check=True,
+        )
+
+        env = self.base_env()
+        state_dir = Path(env["XDG_DATA_HOME"]) / "overwatch-nexon-fix"
+        certdir = state_dir / "certs"
+
+        # 1. Build from minimal bundle containing only SELF_SIGNED_G4 -> fallbacks added
+        res = self.run_sourced(
+            f'host_bundle() {{ echo "{good_bundle}"; }}\nbuild_certdir',
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((certdir / "ca-certificates.crt").is_file())
+        self.assertTrue((certdir / "ca-bundle.crt").is_file())
+        self.assertTrue((certdir / "244b5494.0").exists())
+        self.assertTrue((certdir / ".built-from").is_file())
+
+        # Verify SELF_SIGNED_G4 dropped and PINNED_ROOT present
+        res = self.run_sourced(
+            f'if bundle_has "{certdir}/ca-certificates.crt" "$SELF_SIGNED_G4"; then exit 10; fi\n'
+            f'bundle_has "{certdir}/ca-certificates.crt" "$PINNED_ROOT"\n',
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # 2. Removing sentinel symlink 244b5494.0 must trigger rebuild even if .built-from matches
+        (certdir / "244b5494.0").unlink()
+        res = self.run_sourced(
+            f'host_bundle() {{ echo "{good_bundle}"; }}\nbuild_certdir',
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((certdir / "244b5494.0").exists())
+
+        # 3. Failed rebuild must preserve existing working CERTDIR and leave no temp dirs
+        marker = certdir / ".marker"
+        marker.write_text("intact", encoding="utf-8")
+        res = self.run_sourced(
+            f'host_bundle() {{ echo "{bad_bundle}"; }}\nbuild_certdir',
+            env=env,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue(marker.is_file(), "existing certdir was destroyed on failed rebuild")
+        self.assertTrue((certdir / "ca-certificates.crt").is_file())
+        leftover = [p.name for p in state_dir.iterdir() if p.name.startswith("certs.tmp.")]
+        self.assertEqual(leftover, [], f"leftover staging dirs: {leftover}")
+
+    def test_find_steam_runtime_spaces_and_version_ordering(self):
+        home = self.root / "home with spaces"
+        xdg = self.root / "My Data [umu]"
+        (xdg / "umu" / "steamrt3").mkdir(parents=True)
+        (xdg / "umu" / "steamrt4").mkdir(parents=True)
+        for ver in ("steamrt3", "steamrt4"):
+            runner = xdg / "umu" / ver / "run"
+            runner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            runner.chmod(0o755)
+
+        env = self.base_env(home=home, xdg_data=xdg)
+        res = self.run_sourced("find_steam_runtime", env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), str(xdg / "umu" / "steamrt4" / "run"))
+
+    def test_check_dll_chain_cross_signed_topology_and_edge_cases(self):
+        pki = self.root / "pki"
+        pki.mkdir()
+
+        def ossl(*args):
+            run_cmd(["openssl", *args], cwd=pki, check=True)
+
+        ca_ext = pki / "ca.ext"
+        ca_ext.write_text(
+            "basicConstraints=critical,CA:TRUE\n"
+            "keyUsage=critical,keyCertSign,cRLSign\n"
+            "subjectKeyIdentifier=hash\n"
+            "authorityKeyIdentifier=keyid:always\n",
+            encoding="utf-8",
+        )
+        cs_ext = pki / "cs.ext"
+        cs_ext.write_text(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=codeSigning\n",
+            encoding="utf-8",
+        )
+        ts_ext = pki / "ts.ext"
+        ts_ext.write_text(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=timeStamping\n",
+            encoding="utf-8",
+        )
+
+        # 1. Pinned Root CA (analog of DigiCert Assured ID Root CA)
+        ossl(
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", "pinned.key", "-out", "pinned.pem",
+            "-days", "365", "-subj", "/CN=Test Assured ID Root CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        )
+        # 2. G4 keypair shared by BOTH self-signed G4 and cross-signed G4 (exact real topology!)
+        ossl("genrsa", "-out", "g4.key", "2048")
+        ossl(
+            "req", "-x509", "-key", "g4.key", "-out", "self_g4.pem",
+            "-days", "365", "-subj", "/CN=Test Trusted Root G4",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        )
+        ossl("req", "-new", "-key", "g4.key", "-out", "g4.csr", "-subj", "/CN=Test Trusted Root G4")
+        ossl(
+            "x509", "-req", "-in", "g4.csr", "-CA", "pinned.pem", "-CAkey", "pinned.key",
+            "-CAcreateserial", "-out", "cross_g4.pem", "-days", "365", "-extfile", "ca.ext",
+        )
+        # 3. Code Signing Intermediate CA (signed by G4 key)
+        ossl(
+            "req", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", "cs_ca.key", "-out", "cs_ca.csr",
+            "-subj", "/CN=Test G4 Code Signing CA1",
+        )
+        ossl(
+            "x509", "-req", "-in", "cs_ca.csr", "-CA", "cross_g4.pem", "-CAkey", "g4.key",
+            "-CAcreateserial", "-out", "cs_ca.pem", "-days", "365", "-extfile", "ca.ext",
+        )
+        # 4. Code Signing Leaf (analog of NEXON Korea Corporation)
+        ossl(
+            "req", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", "leaf.key", "-out", "leaf.csr",
+            "-subj", "/CN=Test NEXON Korea Corporation",
+        )
+        ossl(
+            "x509", "-req", "-in", "leaf.csr", "-CA", "cs_ca.pem", "-CAkey", "cs_ca.key",
+            "-CAcreateserial", "-out", "leaf.pem", "-days", "365", "-extfile", "cs.ext",
+        )
+        # 5. Unrelated Timestamping Responder chain (placed FIRST in PKCS#7!)
+        ossl(
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", "ts_root.key", "-out", "ts_root.pem",
+            "-days", "365", "-subj", "/CN=Test Timestamp Root",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        )
+        ossl(
+            "req", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", "ts_leaf.key", "-out", "ts_leaf.csr",
+            "-subj", "/CN=Test Timestamp Responder",
+        )
+        ossl(
+            "x509", "-req", "-in", "ts_leaf.csr", "-CA", "ts_root.pem", "-CAkey", "ts_root.key",
+            "-CAcreateserial", "-out", "ts_leaf.pem", "-days", "365", "-extfile", "ts.ext",
+        )
+        # 6. Completely unrelated Code Signing chain (root is in certdir, NOT pinned root)
+        ossl(
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", "other_root.key", "-out", "other_root.pem",
+            "-days", "365", "-subj", "/CN=Other Unrelated Root",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        )
+        ossl(
+            "req", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", "other_leaf.key", "-out", "other_leaf.csr",
+            "-subj", "/CN=Other Code Signer",
+        )
+        ossl(
+            "x509", "-req", "-in", "other_leaf.csr", "-CA", "other_root.pem", "-CAkey", "other_root.key",
+            "-CAcreateserial", "-out", "other_leaf.pem", "-days", "365", "-extfile", "cs.ext",
+        )
+
+        # Build PKCS#7 with ts_leaf FIRST, then code-signing leaf, then code-signing CA (NO cross_g4!)
+        p7_pem = pki / "dll_certs.pem"
+        p7_pem.write_text(
+            (pki / "ts_leaf.pem").read_text()
+            + (pki / "leaf.pem").read_text()
+            + (pki / "cs_ca.pem").read_text(),
+            encoding="utf-8",
+        )
+        p7_der = subprocess.run(
+            ["openssl", "crl2pkcs7", "-nocrl", "-certfile", str(p7_pem), "-outform", "DER"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        dll_path = pki / "gamescale64.dll"
+        dll_path.write_bytes(build_minimal_signed_pe(p7_der))
+
+        other_p7_der = subprocess.run(
+            ["openssl", "crl2pkcs7", "-nocrl", "-certfile", str(pki / "other_leaf.pem"), "-outform", "DER"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        other_dll = pki / "other.dll"
+        other_dll.write_bytes(build_minimal_signed_pe(other_p7_der))
+
+        unsigned_dll = pki / "unsigned.dll"
+        unsigned_dll.write_bytes(build_minimal_signed_pe(None))
+
+        truncated_dll = pki / "truncated.dll"
+        truncated_dll.write_bytes(b"MZ\x00\x00")
+
+        pinned_fp = cert_sha1_from_pem((pki / "pinned.pem").read_text())
+        self_g4_fp = cert_sha1_from_pem((pki / "self_g4.pem").read_text())
+        cross_g4_der = pem_to_der((pki / "cross_g4.pem").read_text())
+        cross_g4_fp = hashlib.sha1(cross_g4_der).hexdigest().upper()
+
+        # Prefix WITH CrossG4 in CA store
+        pfx_with = pki / "pfx_with"
+        pfx_with.mkdir()
+        (pfx_with / "system.reg").write_text(
+            "WINE REGISTRY Version 2\n\n"
+            + format_wine_reg_cert_section("CA", cross_g4_fp, cross_g4_der),
+            encoding="utf-8",
+        )
+        # Prefix WITHOUT CrossG4
+        pfx_without = pki / "pfx_without"
+        pfx_without.mkdir()
+        (pfx_without / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+
+        # Healthy certdir: pinned + ts_root + other_root (NO self_g4)
+        certdir_ok = pki / "certdir_ok"
+        certdir_ok.mkdir()
+        (certdir_ok / "ca-certificates.crt").write_text(
+            (pki / "pinned.pem").read_text()
+            + (pki / "ts_root.pem").read_text()
+            + (pki / "other_root.pem").read_text(),
+            encoding="utf-8",
+        )
+        # Broken certdir: STILL includes self_g4
+        certdir_bad = pki / "certdir_bad"
+        certdir_bad.mkdir()
+        (certdir_bad / "ca-certificates.crt").write_text(
+            (pki / "self_g4.pem").read_text()
+            + (pki / "pinned.pem").read_text()
+            + (pki / "ts_root.pem").read_text(),
+            encoding="utf-8",
+        )
+
+        def run_check(certdir: Path, dll: Path, pfx: Path):
+            return self.run_sourced(
+                f'SELF_SIGNED_G4="{self_g4_fp}"\n'
+                f'CROSS_G4="{cross_g4_fp}"\n'
+                f'PINNED_ROOT="{pinned_fp}"\n'
+                f'CERTDIR="{certdir}"\n'
+                f'DOCTOR_FAIL=0\n'
+                f'check_dll_chain "{dll}" "{pfx}"\n'
+                f'echo "DOCTOR_FAIL=$DOCTOR_FAIL"\n'
+            )
+
+        # (a) Healthy setup: must PASS and reach Test Assured ID Root CA (picking Code Signing leaf over TS leaf)
+        res = run_check(certdir_ok, dll_path, pfx_with)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("DOCTOR_FAIL=0", res.stdout, res.stdout)
+        self.assertIn("Test NEXON Korea Corporation", res.stdout)
+        self.assertIn("Test Assured ID Root CA", res.stdout)
+
+        # (b) Missing CrossG4 in prefix CA store: must FAIL
+        res = run_check(certdir_ok, dll_path, pfx_without)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("DOCTOR_FAIL=1", res.stdout, res.stdout)
+        self.assertIn("real signature does NOT verify", res.stdout)
+
+        # (c) Broken certdir still containing SelfSignedG4: must FAIL (must not claim pinned root reached!)
+        res = run_check(certdir_bad, dll_path, pfx_with)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("DOCTOR_FAIL=1", res.stdout, res.stdout)
+        self.assertIn("does NOT reach the pinned root", res.stdout)
+
+        # (d) Unrelated CA root (also exercises empty mid.pem without CrossG4): must FAIL
+        res = run_check(certdir_ok, other_dll, pfx_without)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("DOCTOR_FAIL=1", res.stdout, res.stdout)
+        self.assertIn("does NOT reach the pinned root", res.stdout)
+
+        # (e) Unsigned PE: clean failure, no Python traceback
+        res = run_check(certdir_ok, unsigned_dll, pfx_with)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("DOCTOR_FAIL=1", res.stdout, res.stdout)
+        self.assertNotIn("Traceback", res.stdout + res.stderr)
+
+        # (f) Truncated PE: clean failure, no Python traceback
+        res = run_check(certdir_ok, truncated_dll, pfx_with)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("DOCTOR_FAIL=1", res.stdout, res.stdout)
+        self.assertNotIn("Traceback", res.stdout + res.stderr)
+
+    def test_ow_prefix_override_and_cli_lifecycle(self):
+        g4_pem = extract_host_self_signed_g4()
+        if not g4_pem:
+            self.skipTest("host CA bundle does not contain self-signed G4")
+        g4_der = pem_to_der(g4_pem)
+
+        pfx1 = self.root / "Prefix One"
+        pfx2 = self.root / "Prefix Two"
+        for p in (pfx1, pfx2):
+            p.mkdir()
+            (p / "system.reg").write_text(
+                "WINE REGISTRY Version 2\n\n"
+                + format_wine_reg_cert_section("Root", SELF_SIGNED_G4, g4_der),
+                encoding="utf-8",
+            )
+
+        env = self.base_env()
+        # Install Prefix One
+        env1 = dict(env, OW_PREFIX=str(pfx1))
+        res = run_cmd([str(SCRIPT), "install"], env=env1)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((pfx1 / "system.reg.bak-overwatch-nexon-fix").is_file())
+
+        # status with OW_PREFIX=Prefix Two must inspect Prefix Two, not saved Prefix One
+        env2 = dict(env, OW_PREFIX=str(pfx2))
+        res = run_cmd([str(SCRIPT), "status"], env=env2)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(str(pfx2.resolve()), res.stdout)
+        self.assertIn("missing", res.stdout)
+
+        # run with OW_PREFIX=Prefix Two must purge SELF_SIGNED_G4 from Prefix Two and pass env/args
+        res = run_cmd(
+            [str(SCRIPT), "run", "bash", "-c", 'echo "ENV=$PRESSURE_VESSEL_IMPORT_CA_CERTS ARG=$1"', "_", "ok"],
+            env=env2,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("ENV=1 ARG=ok", res.stdout)
+        bwrap_calls = self.bwrap_log.read_text(encoding="utf-8")
+        self.assertIn("/etc/ssl/certs", bwrap_calls)
+        res = self.run_sourced(f'self_signed_root_present "{pfx2}"', env=env)
+        self.assertNotEqual(res.returncode, 0, "cmd_run did not purge self-signed G4 from OW_PREFIX")
+
+        # uninstall Prefix One restores original system.reg and removes STATE_DIR
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env1)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        res = self.run_sourced(f'self_signed_root_present "{pfx1}"', env=env)
+        self.assertEqual(res.returncode, 0, "uninstall did not restore original system.reg")
+        self.assertFalse((Path(env["XDG_DATA_HOME"]) / "overwatch-nexon-fix").exists())
+
+    def test_doctor_multiple_dlls_and_unreadable_dir(self):
+        g4_pem = extract_host_self_signed_g4()
+        if not g4_pem:
+            self.skipTest("host CA bundle does not contain self-signed G4")
+
+        pfx = self.root / "doctor-pfx"
+        (pfx / "drive_c" / "Overwatch" / "_retail_").mkdir(parents=True)
+        (pfx / "drive_c" / "Overwatch" / "_ptr_").mkdir(parents=True)
+        locked = pfx / "drive_c" / "aaa_unreadable"
+        locked.mkdir(parents=True)
+        (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        (pfx / "drive_c" / "Overwatch" / "_retail_" / "gamescale64.dll").write_bytes(
+            build_minimal_signed_pe(None)
+        )
+        (pfx / "drive_c" / "Overwatch" / "_ptr_" / "gamescale64.dll").write_bytes(
+            build_minimal_signed_pe(None)
+        )
+
+        env = dict(self.base_env(), OW_PREFIX=str(pfx))
+        res = run_cmd([str(SCRIPT), "install"], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+        locked.chmod(0o000)
+        try:
+            res = run_cmd([str(SCRIPT), "doctor"], env=env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("5. 환경 / environment", res.stdout)
+            self.assertIn("pressure-vessel sentinel present", res.stdout)
+        finally:
+            locked.chmod(0o755)
+
+    def test_export_root_without_bwrap(self):
+        g4_pem = extract_host_self_signed_g4()
+        if not g4_pem:
+            self.skipTest("host CA bundle does not contain self-signed G4")
+
+        # Build a restricted bin dir with needed tools but explicitly NO bwrap
+        no_bwrap_bin = self.root / "no-bwrap-bin"
+        no_bwrap_bin.mkdir()
+        for tool in ("bash", "openssl", "python3", "readlink", "basename", "dirname"):
+            found = shutil.which(tool)
+            if found:
+                (no_bwrap_bin / tool).symlink_to(found)
+
+        out_pem = self.root / "exported-g4.pem"
+        env = self.base_env()
+        env["PATH"] = str(no_bwrap_bin)
+        res = run_cmd([str(SCRIPT), "export-root", str(out_pem)], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(out_pem.is_file())
+        self.assertEqual(cert_sha1_from_pem(out_pem.read_text(encoding="utf-8")), SELF_SIGNED_G4)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
