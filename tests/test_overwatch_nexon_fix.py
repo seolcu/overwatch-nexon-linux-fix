@@ -2,15 +2,18 @@
 """Offline regression tests for overwatch-nexon-linux-fix.sh."""
 
 import base64
+import fcntl
 import hashlib
 import os
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -1539,6 +1542,279 @@ class OverwatchNexonFixTests(unittest.TestCase):
         res = run_cmd(["sh", "-c", hint.strip()], env=env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse(state.exists())
+
+    def make_original(self, name):
+        """자체서명 G4 가 있는, 설치 전 프리픽스."""
+        pfx = self.root.resolve() / name
+        pfx.mkdir()
+        (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        self.add_self_signed_root(pfx)
+        return pfx, pfx / "system.reg.bak-overwatch-nexon-fix"
+
+    def wait_for(self, ready):
+        deadline = time.monotonic() + 60
+        while not ready():
+            self.assertLess(time.monotonic(), deadline, "timed out")
+            time.sleep(0.02)
+
+    def start_paused(self, env, tool, pattern, *args):
+        """인자가 pattern 에 맞는 첫 tool 호출에서 멈춘 채로 명령을 시작한다.
+        cat 은 읽은 뒤에, mv 는 옮기기 전에 멈춘다. 돌려준 함수를 부르면 계속한다."""
+        hook = Path(tempfile.mkdtemp(dir=self.root))
+        real = shutil.which(tool)
+        pause = f'touch "{hook}/reached"; while [ ! -e "{hook}/go" ]; do sleep 0.02; done'
+        body = f'"{real}" "$@"; rc=$?; {pause}; exit $rc' if tool == "cat" else f'{pause}; exec "{real}" "$@"'
+        (hook / tool).write_text(
+            f'#!/bin/sh\ncase "$*" in {pattern})\n'
+            f'if mkdir "{hook}/once" 2>/dev/null; then {body}; fi;;\nesac\nexec "{real}" "$@"\n',
+            encoding="utf-8",
+        )
+        (hook / tool).chmod(0o755)
+        proc = subprocess.Popen(
+            [str(SCRIPT), *args], env=dict(env, PATH=f"{hook}:{env['PATH']}"), start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+        def stop():
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+
+        self.addCleanup(stop)
+        self.wait_for((hook / "reached").exists)
+        return proc, (hook / "go").touch, stop
+
+    def test_concurrent_record_changes_are_not_lost(self):
+        # 첫 명령이 기록을 읽은 직후(cat) 또는 쓰는 도중(mv)에 멈춘 사이 다른 곳에 install 한다.
+        env, state = self.cli_env()
+        read, write = ("cat", "*/prefix"), ("mv", "*prefixes.tmp*")
+        cases = {
+            "install, another prefix": (read, ["install"], "new", ["A", "C", "new", "late"]),
+            "install, while writing": (write, ["install"], "new", ["A", "C", "new", "late"]),
+            "install, same prefix": (write, ["install"], "late", ["A", "C", "late"]),
+            "uninstall one": (read, ["uninstall"], "C", ["A", "late"]),
+            "uninstall all": (read, ["uninstall"], None, ["late"]),
+            "forget": (read, ["forget", "C"], None, ["A", "late"]),
+        }
+        for name, (hook, args, use, expected) in cases.items():
+            with self.subTest(name):
+                base = Path(tempfile.mkdtemp(dir=self.root)).resolve()
+                for n in ("prefixes", "prefix"):
+                    (state / n).unlink(missing_ok=True)
+                for n in ("A", "C"):
+                    self.install(env, base / n)
+                for n in ("new", "late"):
+                    (base / n).mkdir()
+                    (base / n / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+                args = [str(base / a) if a == "C" else a for a in args]
+                first_env = dict(env, OW_PREFIX=str(base / use)) if use else env
+                first, resume, _ = self.start_paused(first_env, *hook, *args)
+                log = base / "late.log"
+                with log.open("w") as out:
+                    late = subprocess.Popen(
+                        [str(SCRIPT), "install"], env=dict(env, OW_PREFIX=str(base / "late")),
+                        stdout=out, stderr=out,
+                    )
+                # 잠금이 없으면 끝까지 실행되고, 있으면 기다린다고 알린다.
+                self.wait_for(lambda: late.poll() is not None or "waiting for another" in log.read_text())
+                resume()
+                self.assertEqual((first.wait(60), late.wait(60)), (0, 0), log.read_text())
+                records = (state / "prefixes").read_text().split("\0")[:-1] if state.exists() else []
+                self.assertEqual(sorted(records), sorted(str(base / n) for n in expected))
+                self.assertTrue(self.has_cross_cert(base / "late"))
+
+    def test_lock_does_not_outlive_a_killed_run_or_delay_the_game(self):
+        env, state = self.cli_env()
+        pfx, _ = self.make_original("pfx")
+        self.install(env, self.root.resolve() / "other")
+        use = dict(env, OW_PREFIX=str(pfx))
+        first, _, kill = self.start_paused(use, "mv", "*prefixes.tmp*", "install")
+        res = self.run_game(env)
+        self.assertNotIn("waiting for another", res.stderr)
+        self.assertIsNone(first.poll())
+        kill()
+        res = run_cmd([str(SCRIPT), "install"], env=use)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("waiting for another", res.stderr)
+        self.assertEqual(sorted(p.name for p in state.parent.iterdir()), [state.name])
+
+    def test_lock_timeout_and_unlockable_filesystem(self):
+        env, state = self.cli_env()
+        pfx, _ = self.make_original("pfx")
+        env = dict(env, OW_PREFIX=str(pfx))
+        before = (pfx / "system.reg").read_bytes()
+        state.parent.mkdir(parents=True)
+        fd = os.open(state.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            res = self.run_sourced("LOCK_WAIT=0; cmd_install", env=env)
+        finally:
+            os.close(fd)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("Another run is still going", res.stderr)
+        self.assertEqual((pfx / "system.reg").read_bytes(), before)
+        self.assertFalse(state.exists())
+
+        # flock 을 지원하지 않는 파일시스템: 알리고 전처럼 동작한다.
+        site = self.root / "site"
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(
+            "import errno, fcntl\n"
+            "def flock(*a):\n    raise OSError(errno.ENOLCK, 'no locks')\n"
+            "fcntl.flock = flock\n",
+            encoding="utf-8",
+        )
+        for command in ("install", "uninstall"):
+            res = run_cmd([str(SCRIPT), command], env=dict(env, PYTHONPATH=str(site)))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Cannot lock the install record", res.stderr)
+        self.assertTrue(self.has_self_signed_root(pfx))
+
+    # Wine 이 쓰는 줄 형태 (server/registry.c). 자체서명 G4 보다 앞에서 끊기는 백업을 만든다.
+    REG_HEAD = (
+        "WINE REGISTRY Version 2\n;; All keys relative to REGISTRY\\\\Machine\n\n#arch=win64\n\n"
+        "[Software\\\\A \\[x\\]] 1700000000 123\n#time=1da000000000000\n"
+    )
+
+    def test_cut_off_backup_is_not_trusted(self):
+        env, _ = self.cli_env()
+        self.install(env, self.root.resolve() / "other")  # 매번 신뢰 목록을 새로 만들지 않게
+        cuts = {
+            "header": "WINE REGISTRY Ver",
+            "key": self.REG_HEAD + "\n[Software\\\\Micro",
+            "value name": self.REG_HEAD + '"Na',
+            "value type": self.REG_HEAD + '"Name"=dwo',
+            "string": self.REG_HEAD + '"Name"="C:\\\\win\\"do',
+            "expand string": self.REG_HEAD + '@=str(2):"%Sys',
+            "hex": self.REG_HEAD + '"Blob"=hex:03,00,\\\n  00,01,',
+            "hex line break": self.REG_HEAD + '"Blob"=hex(7):03,00,\\\n',
+        }
+        for name, text in cuts.items():
+            with self.subTest(name):
+                pfx, backup = self.make_original(f"cut {name}")
+                use = dict(env, OW_PREFIX=str(pfx))
+                backup.write_text(text, encoding="utf-8")
+                for command in ("install", "uninstall"):
+                    res = run_cmd([str(SCRIPT), command], env=use)
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertTrue(self.has_self_signed_root(pfx), "the cut-off backup was trusted")
+                self.assertFalse(self.has_cross_cert(pfx))
+                self.assertEqual((pfx / f"{backup.name}.damaged").read_text(encoding="utf-8"), text)
+
+        with self.subTest("already lost"):
+            pfx, backup = self.make_original("lost")
+            use = dict(env, OW_PREFIX=str(pfx))
+            self.assertEqual(run_cmd([str(SCRIPT), "install"], env=use).returncode, 0)
+            # G4 항목 한가운데서 끊긴 백업. 잘린 항목을 레지스트리에 옮기면 안 된다.
+            text = backup.read_text(encoding="utf-8")
+            backup.write_text(text[: text.index(",", len(text) // 2) + 1], encoding="utf-8")
+            self.assertIn("empty or cut off", run_cmd([str(SCRIPT), "install"], env=use).stderr)
+            res = run_cmd([str(SCRIPT), "uninstall"], env=use)
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("could not be restored", res.stderr)
+            self.assertFalse(self.has_cross_cert(pfx) or self.has_self_signed_root(pfx))
+
+    def test_complete_backup_is_never_called_cut_off(self):
+        env, _ = self.cli_env()
+        pfx = self.root.resolve() / "pfx"
+        pfx.mkdir()
+        backup = pfx / "system.reg.bak-overwatch-nexon-fix"
+        values = (
+            '"Name"="C:\\\\dir\\\\"', '@="say \\"hi\\""', '"a\\"=b"=""', '"n"=dword:0000000a', '"e"=hex:',
+            '"m"=str(7):"a\\0b\\0"', '"x"=str(2):"%PATH%"', '"h"=hex(b):01,02,\\\n  03,04', '#link',
+            '#class="x"', "[Software\\\\B] 1700000000", "[Software\\\\C]", "", ";; note",
+        )
+        # 줄바꿈 없이 끝나는 파일은 사람이 고친 것일 수 있다. CRLF 도 마찬가지다.
+        for value in values:
+            for end in ("", "\n", "\r\n", "\n\n"):
+                with self.subTest(value=value, end=end):
+                    backup.write_bytes((self.REG_HEAD + value + end).encode())
+                    res = self.run_sourced(
+                        f'if backup_damaged "{pfx}"; then echo damaged; else echo trusted; fi', env=env
+                    )
+                    self.assertEqual(res.stdout, "trusted\n", res.stderr)
+        with self.subTest("cut off after the self-signed G4: still restores it"):
+            pfx, backup = self.make_original("late cut")
+            use = dict(env, OW_PREFIX=str(pfx))
+            self.assertEqual(run_cmd([str(SCRIPT), "install"], env=use).returncode, 0)
+            with backup.open("a", encoding="utf-8") as f:
+                f.write("\n[System\\\\Curr")
+            res = run_cmd([str(SCRIPT), "uninstall"], env=use)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(self.has_self_signed_root(pfx))
+
+    def test_reinstall_after_failed_restore_still_reports_the_loss(self):
+        env, state = self.cli_env()
+        pfx, backup = self.make_original("pfx")
+        env = dict(env, OW_PREFIX=str(pfx))
+
+        def cli(command, code):
+            res = run_cmd([str(SCRIPT), command], env=env)
+            self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+            return res.stderr
+
+        cli("install", 0)
+        backup.write_bytes(b"")
+        cli("uninstall", 1)
+        warned = cli("install", 0)
+        self.assertIn("could not be restored", cli("uninstall", 1))
+        self.assertIn("existing backup is empty", warned)
+        # 안내대로 한 번 더 실행해 받아들이면, 그 뒤의 install 은 새로 시작한다.
+        cli("uninstall", 0)
+        self.assertFalse(state.exists())
+        cli("install", 0)
+        cli("uninstall", 0)
+
+    def test_empty_backup_with_broken_certificate_reports_the_loss(self):
+        env, _ = self.cli_env()
+        for again in (False, True):
+            with self.subTest(install_again=again):
+                pfx, backup = self.make_original(f"pfx {again}")
+                use = dict(env, OW_PREFIX=str(pfx))
+                self.assertEqual(run_cmd([str(SCRIPT), "install"], env=use).returncode, 0)
+                backup.write_bytes(b"")
+                broken = format_wine_reg_cert_section("CA", CROSS_G4, b"broken", lower_header=True)
+                (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n\n" + broken, encoding="utf-8")
+                if again:
+                    self.assertEqual(run_cmd([str(SCRIPT), "install"], env=use).returncode, 0)
+                res = run_cmd([str(SCRIPT), "uninstall"], env=use)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("could not be restored", res.stderr)
+
+    def test_stale_temporary_backups_are_removed(self):
+        env, _ = self.cli_env()
+        pfx, backup = self.make_original("pfx")
+        env = dict(env, OW_PREFIX=str(pfx))
+        # 복사 직후 강제 종료된다.
+        fake_cp = self.bin_dir / "cp"
+        fake_cp.write_text(f'#!/bin/sh\n"{shutil.which("cp")}" "$@"\nkill -9 $PPID\n', encoding="utf-8")
+        fake_cp.chmod(0o755)
+        for _ in range(2):
+            self.assertEqual(run_cmd([str(SCRIPT), "install"], env=env).returncode, -signal.SIGKILL)
+        fake_cp.unlink()
+        killed = list(pfx.glob(f"{backup.name}.tmp.*"))
+        self.assertEqual(len(killed), 2)
+        old = time.time() - 3 * 86400
+        for path in killed:
+            os.utime(path, (old, old))
+        dead = killed[0].name.rsplit(".", 1)[1]
+        # 실행 중인 PID, 방금 만든 파일(PID 가 안 보이는 샌드박스), 사용자의 파일은 남긴다.
+        keep = [pfx / f"{backup.name}.tmp.{n}" for n in (os.getpid(), f"{dead}0000000", "mine", f"{dead}.bak")]
+        for path in keep:
+            path.write_text("keep", encoding="utf-8")
+            if path != keep[1]:
+                os.utime(path, (old, old))
+        for command in ("install", "uninstall"):
+            with self.subTest(command):
+                if command == "uninstall":
+                    killed[0].write_text("again", encoding="utf-8")
+                    os.utime(killed[0], (old, old))
+                res = run_cmd([str(SCRIPT), command], env=env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(sorted(pfx.glob(f"{backup.name}.tmp.*")), sorted(keep))
+        self.assertTrue(self.has_self_signed_root(pfx))
 
 
 if __name__ == "__main__":

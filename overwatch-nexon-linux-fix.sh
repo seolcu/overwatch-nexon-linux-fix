@@ -300,6 +300,47 @@ in_list() {
     return 1
 }
 
+# 기록을 바꾸는 명령(install, uninstall, forget)은 한 번에 하나만 실행한다. 읽고 고쳐 쓰는
+# 사이에 다른 실행이 끼어들면 한쪽의 기록이 사라진다.
+# - $STATE_DIR 는 uninstall 이 지우므로 그 상위 디렉토리를 잠근다. 잠금 파일은 남지 않는다.
+# - 커널 잠금이라 강제 종료돼도 풀린다. 이 셸이 연 fd 에 걸리므로 끝날 때까지 유지된다.
+# - run 은 기록을 읽기만 하고 게임을 기다리게 하면 안 되므로 잠그지 않는다.
+# - 잠글 수 없는 환경(일부 네트워크 파일시스템 등)에서는 알리고 잠금 없이 계속한다.
+LOCK_WAIT=120
+# $1 초까지 기다린다. $2 는 이 셸이 연 fd. 시간이 지나면 75, 잠글 수 없으면 다른 값.
+# python 은 stdin 이 디렉토리면 시작하지 않으므로 fd 3 으로 넘긴다.
+try_lock() {
+    python3 -c '
+import fcntl, sys, time
+end = time.monotonic() + float(sys.argv[1])
+while True:
+    try:
+        fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= end:
+            sys.exit(75)
+        time.sleep(0.1)
+' "$1" 3<&"$2" 2>/dev/null
+}
+
+lock_records() {
+    local dir fd="" rc=0
+    dir="$(dirname "$STATE_DIR")"
+    [ -d "$dir" ] || return 0    # 기록이 있을 수 없다.
+    { exec {fd}<"$dir"; } 2>/dev/null || rc=1
+    if [ "$rc" -eq 0 ]; then try_lock 0 "$fd" || rc=$?; fi
+    if [ "$rc" -eq 75 ]; then
+        warn "다른 install/uninstall/forget 이 끝나기를 기다립니다 / waiting for another install/uninstall/forget"
+        rc=0
+        try_lock "$LOCK_WAIT" "$fd" || rc=$?
+        [ "$rc" -ne 75 ] || die "다른 실행이 끝나지 않아 아무것도 바꾸지 않고 멈춥니다. 그 실행을 끝낸 뒤 다시 실행하세요.
+   Another run is still going; nothing was changed. Finish or stop it, then retry."
+    fi
+    [ "$rc" -eq 0 ] || warn "설치 기록을 잠글 수 없습니다. install/uninstall/forget 을 동시에 실행하지 마세요
+   Cannot lock the install record; do not run install/uninstall/forget at the same time: $dir"
+}
+
 # 기록이 손상됐으면 읽은 데까지만 RECORDS 에 넣고, 문제의 파일을 BAD_RECORD 에 적고 1.
 # 목록은 항상 한 개 이상을 NUL 로 끝맺어 쓰므로, 빈 파일이나 빈 항목, NUL 로 끝나지 않는
 # 내용은 모두 쓰다가 끊겼거나 다른 원인으로 잃은 것이다.
@@ -644,22 +685,66 @@ except BaseException:
 PY
 }
 
+# 교차서명 인증서 항목이 있는지. 값이 깨졌어도 우리가 바꾼 흔적으로 본다.
+cross_entry_present() {
+    LC_ALL=C grep -aqiF "[Software\\\\Microsoft\\\\SystemCertificates\\\\CA\\\\Certificates\\\\$CROSS_G4]" \
+        "$1/system.reg" 2>/dev/null
+}
+
+# 백업이 비었거나, 쓰다가 끊긴 것이 확실하고 자체서명 G4 도 들어 있지 않으면 0.
+# Wine 과 이 스크립트는 항상 줄바꿈으로 끝맺는다. 하지만 줄바꿈만 없는 파일은 사람이 고친
+# 것일 수 있으므로, 마지막 줄이 문법상 끝나지 않은 경우만 잘린 것으로 본다. 줄 경계나
+# 값이 완성된 자리에서 잘린 파일은 정상 파일과 구별할 수 없어 그대로 믿는다.
+backup_damaged() {
+    local bak="$1/system.reg.bak-overwatch-nexon-fix"
+    [ -f "$bak" ] || return 1
+    [ -s "$bak" ] || return 0
+    OW_BAK="$bak" python3 - <<'PY' 2>/dev/null || return 1
+import os, re
+with open(os.environ["OW_BAK"], "rb") as f:
+    data = f.read()
+last = data[data.rfind(b"\n") + 1:]
+string = rb'"(?:[^"\\]|\\.)*'                 # 닫히지 않은 문자열
+name = rb"(?:@|" + string + rb'")'
+cut = (
+    re.search(rb",\\\r?\n *\Z", data[-64:])                               # 이어질 줄이 없음
+    or (last and last == data and b"WINE REGISTRY Version ".startswith(last))
+    or re.fullmatch(rb"\[(?:[^\]\\]|\\.)*\\?", last)                       # [키
+    or re.fullmatch(string + rb"\\?", last)                                # "이름
+    or re.fullmatch(string + rb'"=?', last)                                # "이름"=
+    or re.fullmatch(name + rb"=(?:[a-z]+|(?:str|hex)\([0-9a-f]*\)?|str\([0-9a-f]+\):|dword:)", last)
+    or re.fullmatch(name + rb"=(?:str\([0-9a-f]+\):)?" + string + rb"\\?", last)
+    or re.fullmatch(name + rb"=hex(?:\([0-9a-f]+\))?:[0-9a-f,]*,\\?", last)
+    or re.fullmatch(rb"  [0-9a-f,]*,\\?", last)                            # hex 이어지는 줄
+)
+raise SystemExit(0 if cut else 1)
+PY
+    [ "$(_reg_cert_extract "$1" Root "$SELF_SIGNED_G4" sha1 "${bak##*/}")" != "$SELF_SIGNED_G4" ]
+}
+
 # system.reg 백업이 없으면 만든다. 실패하면 1 이고, 불완전한 백업을 남기지 않는다.
 # 동시에 실행돼도 먼저 만든 백업을 덮어쓰지 않는다. 늦은 쪽은 이미 바뀐 레지스트리를
 # 복사했을 수 있다.
+# $2 는 이번 install 전에도 기록에 있던 프리픽스면 비어 있지 않다.
 backup_registry() {
-    local bak="$1/system.reg.bak-overwatch-nexon-fix" tmp
+    local bak="$1/system.reg.bak-overwatch-nexon-fix" tmp damaged=0
     if [ -f "$bak" ]; then
-        [ -s "$bak" ] && return 0
-        # 비어 있는 백업(이전 버전이 남긴 것)은 원래 상태를 알 수 있을 때만 새로 만든다:
-        # 자체서명 G4 가 아직 있거나, 교차서명 인증서가 없어 바꾼 적이 없는 경우.
-        if cert_installed "$1" && ! self_signed_root_present "$1"; then return 0; fi
+        backup_damaged "$1" || return 0
+        damaged=1
+        # 손상된 백업은 원래 상태를 알 수 있을 때만 새로 만든다: 자체서명 G4 가 아직 있거나,
+        # 바꾼 적이 없는 경우. 기록이 있으면 G4 를 되돌리지 못한 uninstall 뒤일 수 있다.
+        if ! self_signed_root_present "$1" \
+            && { [ -n "${2:-}" ] || cross_entry_present "$1"; }; then return 0; fi
     fi
     tmp="$bak.tmp.$$"
     if cp "$1/system.reg" "$tmp"; then
-        if [ -f "$bak" ] && [ ! -s "$bak" ]; then
-            # 빈 백업이 있는데 남아 있는 교차서명 인증서는 되돌릴 때 지울 대상이다.
-            revert_cert_entries "$1" "$tmp" && mv -T "$tmp" "$bak" && return 0
+        if [ "$damaged" -eq 1 ]; then
+            # 남아 있는 교차서명 인증서는 되돌릴 때 지울 대상이다.
+            if revert_cert_entries "$1" "$tmp"; then
+                # 잘린 백업에도 쓸 내용이 있을 수 있으니 버리지 않는다.
+                [ ! -s "$bak" ] || ln -T "$bak" "$bak.damaged" 2>/dev/null || true
+                mv -T "$tmp" "$bak" && return 0
+            fi
         # ln 은 이미 있는 이름을 덮어쓰지 않는다.
         elif ln -T "$tmp" "$bak" 2>/dev/null || [ -f "$bak" ]; then
             rm -f "$tmp"
@@ -673,7 +758,27 @@ backup_registry() {
     return 1
 }
 
+# 강제 종료된 backup_registry 가 남긴 임시 파일을 지운다. 샌드박스 안의 다른 실행은 PID 가
+# 보이지 않을 수 있어, 하루 넘게 그대로인 것만 지운다. 온전한 백업이 없으면 남겨 둔다.
+remove_stale_backup_tmp() {
+    local bak="$1/system.reg.bak-overwatch-nexon-fix" f pid
+    [ -f "$bak" ] && ! backup_damaged "$1" || return 0
+    for f in "$bak".tmp.*; do
+        pid="${f##*.tmp.}"
+        [[ "$pid" =~ ^[0-9]+$ ]] && [ ! -e "/proc/$pid" ] || continue
+        if [ -n "$(find "$f" -maxdepth 0 -type f -mmin +1440 2>/dev/null)" ]; then
+            rm -f "$f" || true
+        fi
+    done
+}
+
+warn_damaged_backup() {
+    warn "기존 백업이 비어 있거나 잘려 있어 자체서명 G4 의 원래 상태를 알 수 없습니다. uninstall 은 교차서명 인증서만 지울 수 있습니다. 온전한 사본이 있으면 이 파일을 바꿔 두세요
+   The existing backup is empty or cut off, so uninstall cannot restore the self-signed G4. Replace it if you have a good copy: $1/system.reg.bak-overwatch-nexon-fix"
+}
+
 # 프리픽스에 필요한 두 가지를 한꺼번에 맞춘다: 교차서명 인증서 설치 + 자체서명 G4 제거.
+# $2 는 backup_registry 참고.
 prepare_prefix() {
     local pfx="$1"
     local reg="$pfx/system.reg" need_cert=0 need_purge=0
@@ -682,11 +787,8 @@ prepare_prefix() {
 
     if [ "$need_cert" -eq 0 ] && [ "$need_purge" -eq 0 ]; then
         msg "프리픽스는 이미 준비돼 있습니다 / prefix already prepared"
-        local bak="$reg.bak-overwatch-nexon-fix"
-        if [ -f "$bak" ] && [ ! -s "$bak" ]; then
-            warn "기존 백업이 비어 있어 자체서명 G4 의 원래 상태를 알 수 없습니다. uninstall 은 교차서명 인증서만 지울 수 있습니다. 온전한 사본이 있으면 이 파일을 바꿔 두세요
-   The existing backup is empty, so uninstall cannot restore the self-signed G4. Replace it if you have a good copy: $bak"
-        fi
+        if backup_damaged "$pfx"; then warn_damaged_backup "$pfx"; fi
+        remove_stale_backup_tmp "$pfx"
         return
     fi
     if pgrep -x wineserver >/dev/null 2>&1; then
@@ -695,10 +797,15 @@ prepare_prefix() {
    강제 종료: pkill -x wineserver"
     fi
 
-    backup_registry "$pfx" \
+    backup_registry "$pfx" "${2:-}" \
         || die "백업하지 못해 레지스트리를 바꾸지 않고 멈춥니다. 쓰기 권한과 디스크 공간을 확인하세요.
    Backup failed; the registry was not changed. Check permissions and disk space: $pfx"
-    echo "     백업 / backup: $reg.bak-overwatch-nexon-fix"
+    if backup_damaged "$pfx"; then
+        warn_damaged_backup "$pfx"
+    else
+        echo "     백업 / backup: $reg.bak-overwatch-nexon-fix"
+    fi
+    remove_stale_backup_tmp "$pfx"
     if [ "$need_cert" -eq 1 ]; then install_cert "$pfx"; fi
     purge_self_signed_root "$pfx"
 }
@@ -765,9 +872,12 @@ PY
 
 # 백업 파일 전체를 되돌리면 설치 이후 게임·런처가 쓴 레지스트리가 모두 사라진다.
 # 우리가 건드린 두 항목(교차서명 인증서, 자체서명 G4 Root)만 백업 시점 상태로 맞춘다.
+# 백업이 손상됐으면 빈 것으로 본다. 잘린 항목을 레지스트리에 옮기면 안 된다.
 # $2 는 고칠 파일 (기본 $1/system.reg)
 revert_cert_entries() {
-    OW_REG="${2:-$1/system.reg}" OW_BAK="$1/system.reg.bak-overwatch-nexon-fix" \
+    local bak="$1/system.reg.bak-overwatch-nexon-fix"
+    if backup_damaged "$1"; then bak=/dev/null; fi
+    OW_REG="${2:-$1/system.reg}" OW_BAK="$bak" \
     OW_CROSS="$CROSS_G4" OW_SELF="$SELF_SIGNED_G4" python3 - <<'PY'
 import os, shutil, tempfile
 reg, bak = os.environ["OW_REG"], os.environ["OW_BAK"]
@@ -832,11 +942,14 @@ shell_path() {
 # ── 서브커맨드 ────────────────────────────────────────────────────────────
 cmd_install() {
     check_deps
-    mkdir -p "$STATE_DIR"
-    local pfx; pfx="$(resolve_prefix)"
+    local pfx recorded=""; pfx="$(resolve_prefix)"
     msg "프리픽스 / prefix: $pfx"
+    mkdir -p "$(dirname "$STATE_DIR")"
+    lock_records
+    mkdir -p "$STATE_DIR"
+    if find_record "$pfx"; then recorded=1; fi
     record_prefix "$pfx"
-    prepare_prefix "$pfx"
+    prepare_prefix "$pfx" "$recorded"
     build_certdir
     local self_cmd; self_cmd="$(shell_path "$SELF")"
     cat <<EOF
@@ -1348,7 +1461,7 @@ purge_before_run() {
     fi
     self_signed_root_present "$pfx" || return 0
     # install 때 바꿀 것이 없었던 프리픽스에는 백업이 없다.
-    if [ ! -s "$bak" ]; then
+    if [ ! -f "$bak" ] || backup_damaged "$pfx"; then
         if ! backup_registry "$pfx"; then
             warn "백업하지 못해 자체서명 G4 를 지우지 않습니다 / backup failed; self-signed G4 not removed: $bak"
             return 0
@@ -1475,9 +1588,9 @@ uninstall_prefix() {
         return 1
     fi
     local bak="$pfx/system.reg.bak-overwatch-nexon-fix" lost=0
-    # 백업이 비어 있어도 교차서명 인증서는 지운다. 자체서명 G4 를 정말 잃는 것은 우리가
-    # 바꾼 흔적(교차서명 인증서)은 있는데 G4 가 없는 경우뿐이다.
-    if [ -f "$bak" ] && [ ! -s "$bak" ] && cert_installed "$pfx" && ! self_signed_root_present "$pfx"; then
+    # 백업이 손상됐어도 교차서명 인증서는 지운다. 자체서명 G4 를 정말 잃는 것은 우리가
+    # 바꾼 흔적(교차서명 인증서 항목)은 있는데 G4 가 없는 경우뿐이다.
+    if backup_damaged "$pfx" && cross_entry_present "$pfx" && ! self_signed_root_present "$pfx"; then
         lost=1
     fi
     if [ -f "$bak" ]; then
@@ -1486,14 +1599,15 @@ uninstall_prefix() {
             return 1
         fi
         msg "프리픽스의 인증서 항목 복원 / prefix certificate entries restored: $pfx"
+        remove_stale_backup_tmp "$pfx"
         # 설치 전부터 있었거나, 설치 뒤에 다시 만든 백업(purge_before_run)이다. 구별할 수 없다.
         if cert_installed "$pfx"; then
             warn "교차서명 인증서는 백업에도 있어 남겨 두었습니다. 설치 전부터 있던 것인지 알 수 없습니다 (무해합니다)
    The cross-certificate is also in the backup, so it was kept; it may predate the install (harmless): $pfx"
         fi
         if [ "$lost" -eq 1 ]; then
-            warn "자체서명 G4 는 되돌리지 못했습니다 (백업이 비어 있음). 교차서명 인증서는 지웠습니다. 온전한 백업 사본이 있으면 빈 파일을 바꾼 뒤, 없으면 그대로 uninstall 을 한 번 더 실행해 기록을 정리하세요
-   The self-signed G4 could not be restored (the backup is empty); the cross-certificate was removed. Put a good copy in its place if you have one, then run uninstall again (without one, that just clears the record): $bak"
+            warn "자체서명 G4 는 되돌리지 못했습니다 (백업이 비어 있거나 잘려 있음). 교차서명 인증서는 지웠습니다. 온전한 백업 사본이 있으면 그 파일을 바꾼 뒤, 없으면 그대로 uninstall 을 한 번 더 실행해 기록을 정리하세요
+   The self-signed G4 could not be restored (the backup is empty or cut off); the cross-certificate was removed. Put a good copy in its place if you have one, then run uninstall again (without one, that just clears the record): $bak"
             return 1
         fi
     else
@@ -1521,6 +1635,7 @@ report_unrecorded_prefixes() {
 
 cmd_uninstall() {
     local p t targets=() others=() failed=() remaining=()
+    lock_records
     require_records
     # OW_PREFIX 가 있으면 그곳만, 없으면 기록된 모든 프리픽스를 되돌린다.
     if [ -n "${OW_PREFIX:-}" ] || [ ${#RECORDS[@]} -eq 0 ]; then
@@ -1580,6 +1695,7 @@ cmd_uninstall() {
 cmd_forget() {
     [ $# -eq 1 ] && [ -n "$1" ] || die "기록을 지울 프리픽스 경로 하나를 주세요 / usage: forget <prefix>"
     local want="$1" p rest=()
+    lock_records
     require_records
     in_list "$want" "${RECORDS[@]}" || want="$(readlink -m -- "$want")"
     in_list "$want" "${RECORDS[@]}" || die "기록에 없는 경로입니다 / not a recorded prefix: $1"
