@@ -96,7 +96,12 @@ through the wrapper every time**, because the trust list swap only applies to th
 launched process — which is exactly what keeps your system untouched.
 
 On every launch the wrapper also removes the self-signed certificate if the game put it
-back into the prefix. It does not change the registry of a prefix you never ran `install`
+back into the prefix. With `OW_PREFIX` it checks only that prefix. Without it, it checks
+every prefix you ran `install` on, plus the one the launcher passes in
+`STEAM_COMPAT_DATA_PATH` or `WINEPREFIX`. Earlier versions recorded only the last prefix,
+so if you installed on several, run `install` once more on each. It warns about a prefix
+that is recorded as installed but has no cross-signed certificate (for example, after the
+launcher recreated it). It does not change the registry of a prefix you never ran `install`
 on; it prints a warning and runs the command anyway. The fix does not work in that case,
 so run `install` first. It also warns and runs the command if no prefix can be selected or
 the certificate cannot be removed. If a Wine session is already running, the prefix is not
@@ -310,6 +315,10 @@ missing or inaccessible, the exit status is `1`. Older versions recorded only th
 prefix, so earlier ones are just reported when auto-detection finds them; revert those
 with the printed command. Prefixes outside the searched locations are not reported, so
 pass them with `OW_PREFIX` yourself.
+
+If the backup file is empty (an earlier version could leave one when the disk was full),
+`uninstall` does not change that prefix and exits with status `1`. If you have no good
+copy, delete the empty backup file and run it again; the registry is then left as is.
 
 If you moved or deleted a prefix, the record of the old path remains and `uninstall`
 keeps failing. Revert a moved prefix with `OW_PREFIX=/new/path ... uninstall`, then drop

@@ -645,11 +645,30 @@ PY
 }
 
 # system.reg 백업이 없으면 만든다. 실패하면 1 이고, 불완전한 백업을 남기지 않는다.
+# 동시에 실행돼도 먼저 만든 백업을 덮어쓰지 않는다. 늦은 쪽은 이미 바뀐 레지스트리를
+# 복사했을 수 있다.
 backup_registry() {
-    local bak="$1/system.reg.bak-overwatch-nexon-fix"
-    [ -f "$bak" ] && return 0
-    cp "$1/system.reg" "$bak.tmp" && mv -T "$bak.tmp" "$bak" && return 0
-    rm -f "$bak.tmp"
+    local bak="$1/system.reg.bak-overwatch-nexon-fix" tmp
+    if [ -f "$bak" ]; then
+        [ -s "$bak" ] && return 0
+        # 비어 있는 백업(이전 버전이 남긴 것)은 원래 항목이 아직 있을 때만 새로 만든다.
+        # 이미 바뀐 레지스트리로 채우면 uninstall 이 원래 상태를 안다고 착각한다.
+        self_signed_root_present "$1" || return 0
+    fi
+    tmp="$bak.tmp.$$"
+    if cp "$1/system.reg" "$tmp"; then
+        if [ -f "$bak" ] && [ ! -s "$bak" ]; then
+            mv -T "$tmp" "$bak" && return 0
+        # ln 은 이미 있는 이름을 덮어쓰지 않는다.
+        elif ln -T "$tmp" "$bak" 2>/dev/null || [ -f "$bak" ]; then
+            rm -f "$tmp"
+            return 0
+        # 하드 링크가 안 되는 파일시스템, 끊어진 링크
+        else
+            mv -T "$tmp" "$bak" && return 0
+        fi
+    fi
+    rm -f "$tmp"
     return 1
 }
 
@@ -1311,9 +1330,16 @@ purge_before_run() {
      OW_PREFIX=$(shell_path "$pfx") $(shell_path "$SELF") install"
         return 0
     fi
+    # 런처가 프리픽스를 다시 만들면 기록만 남고 인증서는 없다.
+    if ! cert_installed "$pfx"; then
+        warn "설치 기록은 있지만 교차서명 인증서가 없는 프리픽스입니다. 여기서는 픽스가 동작하지 않습니다. 다시 install 하거나, 쓰지 않는 곳이면 기록을 지우세요.
+   Recorded as installed but the cross-certificate is missing; the fix will not work there.
+     OW_PREFIX=$(shell_path "$pfx") $(shell_path "$SELF") install
+     $(shell_path "$SELF") forget $(shell_path "$pfx")"
+    fi
     self_signed_root_present "$pfx" || return 0
     # install 때 바꿀 것이 없었던 프리픽스에는 백업이 없다.
-    if [ ! -f "$bak" ]; then
+    if [ ! -s "$bak" ]; then
         if ! backup_registry "$pfx"; then
             warn "백업하지 못해 자체서명 G4 를 지우지 않습니다 / backup failed; self-signed G4 not removed: $bak"
             return 0
@@ -1324,6 +1350,47 @@ purge_before_run() {
     purge_self_signed_root "$pfx" 2>/dev/null \
         || warn "자체서명 G4 를 지우지 못했습니다. 이대로는 픽스가 동작하지 않을 수 있습니다. 쓰기 권한과 디스크 공간을 확인하세요.
    Could not remove the self-signed G4; the fix may not work. Check permissions and disk space: $pfx"
+}
+
+# run 이 정리할 프리픽스를 RUN_TARGETS 에 모은다. OW_PREFIX 가 있으면 그곳뿐이다.
+# 없으면 install 한 곳 전부와, 런처가 환경 변수로 넘긴 곳이다. 환경 변수만 믿지 않는
+# 이유: 일반 셸에 남은 값일 수 있고, `run env WINEPREFIX=… wine` 처럼 여기서는 보이지
+# 않을 수도 있다.
+RUN_TARGETS=()
+add_run_target() {
+    local p
+    [ -f "$1/system.reg" ] || return 0
+    for p in "${RUN_TARGETS[@]}"; do
+        [ "$p" -ef "$1" ] && return 0
+    done
+    RUN_TARGETS+=("$1")
+}
+
+collect_run_targets() {
+    local p last
+    RUN_TARGETS=()
+    if [ -n "${OW_PREFIX:-}" ]; then
+        p="$(resolve_prefix)" && RUN_TARGETS=("$p")
+        return 0
+    fi
+    load_records || true    # 읽기만 한다.
+    for p in "${RECORDS[@]}"; do add_run_target "$p"; done
+    # Proton 은 WINEPREFIX 를 STEAM_COMPAT_DATA_PATH/pfx 로 덮어쓰므로 이쪽이 먼저다.
+    if [ -n "${STEAM_COMPAT_DATA_PATH:-}" ] && [ -f "$STEAM_COMPAT_DATA_PATH/pfx/system.reg" ]; then
+        add_run_target "$(readlink -f "$STEAM_COMPAT_DATA_PATH/pfx")"
+    elif [ -n "${WINEPREFIX:-}" ] && [ -f "$WINEPREFIX/system.reg" ]; then
+        add_run_target "$(readlink -f "$WINEPREFIX")"
+    fi
+    # 마지막 설치 기록을 쓸 수 없으면 자동 탐색도 한다.
+    last="$(cat "$STATE_DIR/prefix" 2>/dev/null || true)"
+    if [ -z "$last" ] || [ ! -f "$last/system.reg" ]; then
+        if [ ${#RUN_TARGETS[@]} -eq 0 ]; then
+            p="$(target_prefix)" && add_run_target "$p"
+        else
+            p="$(target_prefix 2>/dev/null)" && add_run_target "$p"
+        fi
+    fi
+    return 0
 }
 
 cmd_run() {
@@ -1340,9 +1407,11 @@ cmd_run() {
     # 않고 경고만 한다.
     if [ -z "$(live_sessions)" ]; then
         local pfx
-        if pfx="$(target_prefix)"; then
+        collect_run_targets
+        for pfx in "${RUN_TARGETS[@]}"; do
             purge_before_run "$pfx"
-        else
+        done
+        if [ ${#RUN_TARGETS[@]} -eq 0 ]; then
             warn "프리픽스를 정하지 못해 레지스트리를 확인하지 않고 실행합니다. 픽스가 동작하지 않을 수 있습니다.
    No prefix selected; launching without checking the registry. The fix may not work."
         fi
@@ -1396,7 +1465,13 @@ uninstall_prefix() {
         warn "되돌리지 못함 (없거나 접근할 수 없음) / not reverted (missing or inaccessible): $pfx"
         return 1
     fi
-    if [ -f "$pfx/system.reg.bak-overwatch-nexon-fix" ]; then
+    local bak="$pfx/system.reg.bak-overwatch-nexon-fix"
+    if [ -f "$bak" ] && [ ! -s "$bak" ]; then
+        warn "되돌리지 못함 (백업이 비어 있음). 레지스트리는 그대로 둡니다. 온전한 사본이 없다면 이 빈 파일을 지우고 다시 uninstall 하세요
+   Not reverted (the backup is empty); the registry was left as is. If you have no good copy, delete the empty file and uninstall again: $bak"
+        return 1
+    fi
+    if [ -f "$bak" ]; then
         if ! revert_cert_entries "$pfx"; then
             warn "되돌리지 못함 (복원 실패) / not reverted (restore failed): $pfx"
             return 1

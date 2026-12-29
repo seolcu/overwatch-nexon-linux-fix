@@ -1113,8 +1113,13 @@ class OverwatchNexonFixTests(unittest.TestCase):
                 before = (pfx / "system.reg").read_bytes()
                 for name in damaged:
                     (state / name).write_bytes(b"")
-                self.assertIn("No prefix selected", self.run_game(env).stderr)
-                self.assertEqual((pfx / "system.reg").read_bytes(), before)
+                res = self.run_game(env)
+                if damaged == ["prefix"]:
+                    # 전체 목록은 남아 있으므로 그곳은 계속 정리한다.
+                    self.assertFalse(self.has_self_signed_root(pfx))
+                else:
+                    self.assertIn("No prefix selected", res.stderr)
+                    self.assertEqual((pfx / "system.reg").read_bytes(), before)
         with self.subTest("wrong OW_PREFIX"):
             res = self.run_game(env, self.root / "nope")
             self.assertIn("no system.reg", res.stderr)
@@ -1336,6 +1341,135 @@ class OverwatchNexonFixTests(unittest.TestCase):
             self.assertEqual("fails inside the container" in res.stdout, code == 1)
             failed.append(int(re.search(r"(\d+) check\(s\) failed", res.stderr).group(1)))
         self.assertEqual(failed[1] - failed[0], 1)
+
+    def test_run_purges_every_installed_prefix(self):
+        env, state = self.cli_env()
+        base = self.root.resolve()
+        compat, other = base / "compat data", base / "other"
+        first, link = compat / "pfx", base / "link"
+        self.install(env, first)
+        self.install(env, other)
+        link.symlink_to(compat)
+
+        cases = {
+            "no environment": {},
+            "STEAM_COMPAT_DATA_PATH": {"STEAM_COMPAT_DATA_PATH": str(compat)},
+            "symlinked path": {"STEAM_COMPAT_DATA_PATH": str(link), "WINEPREFIX": str(link / "pfx")},
+            "stale WINEPREFIX": {"WINEPREFIX": str(other)},
+            "missing folders": {"STEAM_COMPAT_DATA_PATH": str(base / "no"), "WINEPREFIX": str(base / "no")},
+        }
+        for name, extra in cases.items():
+            with self.subTest(name):
+                self.add_self_signed_root(first)
+                self.add_self_signed_root(other)
+                res = self.run_game(dict(env, **extra))
+                self.assertFalse(self.has_self_signed_root(first))
+                self.assertFalse(self.has_self_signed_root(other))
+                self.assertEqual(res.stderr, "")
+
+        with self.subTest("explicit OW_PREFIX wins"):
+            self.add_self_signed_root(first)
+            self.add_self_signed_root(other)
+            self.run_game(dict(env, WINEPREFIX=str(first)), other)
+            self.assertTrue(self.has_self_signed_root(first))
+            self.assertFalse(self.has_self_signed_root(other))
+
+        with self.subTest("a failed install does not take over"):
+            failed = base / "failed"
+            failed.mkdir()
+            (failed / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+            (failed / "system.reg.bak-overwatch-nexon-fix").mkdir()
+            res = run_cmd([str(SCRIPT), "install"], env=dict(env, OW_PREFIX=str(failed)))
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.run_game(env)
+            self.assertFalse(self.has_self_signed_root(first))
+
+    def test_run_follows_environment_to_unrecorded_prefix(self):
+        # 이전 버전은 마지막 프리픽스만 기록했다.
+        env, state = self.cli_env()
+        base = self.root.resolve()
+        old, last, never = base / "old", base / "last", base / "never"
+        self.install(env, old)
+        self.install(env, last)
+        (state / "prefixes").unlink()
+        never.mkdir()
+        (never / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        self.add_self_signed_root(old)
+        self.add_self_signed_root(never)
+        before = (never / "system.reg").read_bytes()
+
+        res = self.run_game(dict(env, WINEPREFIX=str(old)))
+        self.assertFalse(self.has_self_signed_root(old))
+        res = self.run_game(dict(env, WINEPREFIX=str(never)))
+        self.assertIn("Not installed on this prefix", res.stderr)
+        self.assertEqual((never / "system.reg").read_bytes(), before)
+
+    def test_run_warns_when_recorded_prefix_lost_the_certificate(self):
+        env, _ = self.cli_env()
+        pfx = self.root.resolve() / "pfx"
+        self.install(env, pfx)
+        self.assertEqual(self.run_game(env).stderr, "")
+        (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        res = self.run_game(env)
+        self.assertIn("cross-certificate is missing", res.stderr)
+
+    def test_concurrent_install_keeps_the_original_backup(self):
+        env, _ = self.cli_env()
+        pfx = self.root.resolve() / "pfx"
+        pfx.mkdir()
+        (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        self.add_self_signed_root(pfx)
+        # 첫 cp 가 복사하기 직전에 다른 install 이 처음부터 끝까지 실행된다.
+        other_state = self.root / "other-state"
+        cp = shutil.which("cp")
+        fake_cp = self.bin_dir / "cp"
+        fake_cp.write_text(
+            "#!/bin/sh\n"
+            f'if mkdir "{self.root}/once" 2>/dev/null; then\n'
+            f'    XDG_DATA_HOME="{other_state}" "{SCRIPT}" install >/dev/null || exit 1\n'
+            "fi\n"
+            f'exec "{cp}" "$@"\n',
+            encoding="utf-8",
+        )
+        fake_cp.chmod(0o755)
+        env = dict(env, OW_PREFIX=str(pfx))
+        for command in ("install", "uninstall"):
+            res = run_cmd([str(SCRIPT), command], env=env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(self.has_self_signed_root(pfx), "the original backup was overwritten")
+        self.assertFalse(self.has_cross_cert(pfx))
+        self.assertEqual(sorted(os.listdir(pfx)), ["system.reg", "system.reg.bak-overwatch-nexon-fix"])
+
+    def test_empty_backup_is_not_trusted(self):
+        env, state = self.cli_env()
+        pfx = self.root.resolve() / "pfx"
+        pfx.mkdir()
+        (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        self.add_self_signed_root(pfx)
+        backup = pfx / "system.reg.bak-overwatch-nexon-fix"
+        env = dict(env, OW_PREFIX=str(pfx))
+
+        def cli(command):
+            return run_cmd([str(SCRIPT), command], env=env)
+
+        with self.subTest("original entry still there: back it up again"):
+            backup.write_bytes(b"")
+            self.assertEqual(cli("install").returncode, 0)
+            self.assertEqual(cli("uninstall").returncode, 0)
+            self.assertTrue(self.has_self_signed_root(pfx))
+        with self.subTest("registry already changed: do not report success"):
+            self.assertEqual(cli("install").returncode, 0)
+            backup.write_bytes(b"")
+            self.assertEqual(cli("install").returncode, 0)
+            before = (pfx / "system.reg").read_bytes()
+            res = cli("uninstall")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            self.assertIn("backup is empty", res.stderr)
+            self.assertEqual((pfx / "system.reg").read_bytes(), before)
+            self.assertTrue(state.exists())
+            backup.unlink()
+            self.assertEqual(cli("uninstall").returncode, 0)
+            self.assertFalse(state.exists())
 
 
 if __name__ == "__main__":
