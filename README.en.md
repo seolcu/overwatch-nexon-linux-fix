@@ -94,6 +94,11 @@ Installing the certificate is not enough on its own. **The game has to be launch
 through the wrapper every time**, because the trust list swap only applies to the
 launched process — which is exactly what keeps your system untouched.
 
+On every launch the wrapper also removes the self-signed certificate if the game put it
+back into the prefix. It does not change the registry of a prefix you never ran `install`
+on; it prints a warning and runs the command anyway. The fix does not work in that case,
+so run `install` first.
+
 The wrapper command is the same for every launcher:
 
 ```
@@ -313,6 +318,12 @@ the old record:
 `forget` removes only that record; it does not revert the prefix. If the prefix is just
 temporarily inaccessible, such as on an external drive, reconnect it and run `uninstall`
 instead. Dropping the last record also removes the trust list.
+
+If the install record (`~/.local/share/overwatch-nexon-fix/prefixes`) is unreadable, empty
+or cut off, `install`, `uninstall` and `forget` change nothing and exit with status `1`.
+Follow the printed steps: fix the permissions, or move the damaged record aside and run
+`OW_PREFIX=/path ... uninstall` (or `install` to keep using it) for every prefix you
+installed to. `run` is not blocked by this.
 
 **Remember to remove the wrapper from your launcher's settings too.**
 

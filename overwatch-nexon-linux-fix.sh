@@ -300,29 +300,80 @@ in_list() {
     return 1
 }
 
+# 기록이 손상됐으면 읽은 데까지만 RECORDS 에 넣고, 문제의 파일을 BAD_RECORD 에 적고 1.
+# 목록은 항상 한 개 이상을 NUL 로 끝맺어 쓰므로, 빈 파일이나 빈 항목, NUL 로 끝나지 않는
+# 내용은 모두 쓰다가 끊겼거나 다른 원인으로 잃은 것이다.
+BAD_RECORD=""
 load_records() {
-    local p
-    RECORDS=()
-    if [ -r "$STATE_DIR/prefixes" ]; then
+    local p list="$STATE_DIR/prefixes"
+    RECORDS=() BAD_RECORD=""
+    if [ -f "$list" ] && [ -r "$list" ]; then
         while IFS= LC_ALL=C read -r -d '' p; do
-            RECORDS+=("$p")
-        done < "$STATE_DIR/prefixes"
+            if [ -n "$p" ]; then RECORDS+=("$p"); else BAD_RECORD="$list"; fi
+        done < "$list"
+        if [ -n "$p" ] || [ ${#RECORDS[@]} -eq 0 ]; then BAD_RECORD="$list"; fi
+    elif [ -e "$list" ]; then
+        BAD_RECORD="$list"
     fi
     p="$(cat "$STATE_DIR/prefix" 2>/dev/null || true)"
-    if [ -n "$p" ] && ! in_list "$p" "${RECORDS[@]}"; then RECORDS+=("$p"); fi
+    if [ -n "$p" ]; then
+        in_list "$p" "${RECORDS[@]}" || RECORDS+=("$p")
+    elif [ -e "$STATE_DIR/prefix" ] && [ ! -e "$list" ]; then
+        # 이전 버전의 상태에서는 이 파일이 유일한 기록이다.
+        BAD_RECORD="$STATE_DIR/prefix"
+    fi
+    [ -z "$BAD_RECORD" ]
+}
+
+# 기록을 고치거나 지우는 명령용. 손상된 기록을 덮어쓰거나 지우면 어디에 설치했는지
+# 알 수 없게 되므로, 아무것도 바꾸지 않고 복구 방법을 알린 뒤 끝낸다.
+require_records() {
+    load_records && return
+    local self bad aside p
+    self="$(shell_path "$SELF")"
+    bad="$(shell_path "$BAD_RECORD")"
+    aside="$(shell_path "$STATE_DIR.$(basename "$BAD_RECORD").broken")"
+    warn "설치 기록을 읽을 수 없거나 손상됐습니다. 아무것도 바꾸지 않았습니다.
+   The install record is unreadable or damaged; nothing was changed: $BAD_RECORD"
+    {
+        if [ ! -r "$BAD_RECORD" ]; then
+            echo "   권한 문제라면 아래 명령 뒤에 다시 실행하세요 / if it is a permission problem, run this and retry:"
+            echo "     chmod u+r $bad"
+            echo "   그래도 안 되면 / if that does not help:"
+        elif [ -s "$BAD_RECORD" ]; then
+            echo "   남아 있는 내용 (잘린 경로가 있을 수 있음) / what is left (a path may be cut off):"
+            tr '\0' '\n' < "$BAD_RECORD" | sed '/^$/d; s/^/     /'
+            echo
+        fi
+        if [ ${#RECORDS[@]} -gt 0 ]; then
+            echo "   읽을 수 있는 기록 / readable records:"
+            for p in "${RECORDS[@]}"; do echo "     $(shell_path "$p")"; done
+        fi
+        echo "   1. 손상된 기록을 옮겨 둡니다 / move the damaged record aside:"
+        echo "     mv $bad $aside"
+        echo "   2. 설치했던 프리픽스마다 실행합니다 / then, for every prefix you installed to:"
+        echo "     되돌리기 / revert  : OW_PREFIX=<prefix> $self uninstall"
+        echo "     계속 쓰기 / keep it: OW_PREFIX=<prefix> $self install"
+        echo "   설치했던 프리픽스에는 보통 이 파일이 있습니다 / prefixes you installed to usually contain:"
+        echo "     system.reg.bak-overwatch-nexon-fix"
+    } >&2
+    exit 1
 }
 
 # $1: 마지막으로 설치한 곳, 나머지: 전체 목록
 save_records() {
     local last="$1"
     shift
-    printf '%s\0' "$@" > "$STATE_DIR/prefixes"
-    printf '%s\n' "$last" > "$STATE_DIR/prefix"
+    # 쓰다가 실패해도(디스크 가득 참 등) 기존 기록을 잃지 않도록 다 쓴 뒤에 바꾼다.
+    printf '%s\0' "$@" > "$STATE_DIR/prefixes.tmp"
+    printf '%s\n' "$last" > "$STATE_DIR/prefix.tmp"
+    mv -f "$STATE_DIR/prefixes.tmp" "$STATE_DIR/prefixes"
+    mv -f "$STATE_DIR/prefix.tmp" "$STATE_DIR/prefix"
 }
 
 record_prefix() {
     local p list=()
-    load_records
+    require_records
     for p in "${RECORDS[@]}"; do
         [[ "$p" == "$1" ]] || list+=("$p")
     done
@@ -1144,7 +1195,6 @@ cmd_doctor() {
                 env PRESSURE_VESSEL_IMPORT_CA_CERTS=1 \
                 "$runtime" -- "$SELF" doctor --inside >"$out" 2>&1 && rc=0 || rc=$?
             if [ "$rc" -ne 0 ]; then
-                DOCTOR_FAIL=$((DOCTOR_FAIL + 1))
                 d_bad "Steam Linux Runtime 컨테이너 안에서 실패 / fails inside the container"
                 d_info "pressure-vessel이 호스트 인증서 임포트를 건너뛰었을 수 있습니다."
                 d_info "PRESSURE_VESSEL_VERBOSE=1로 재실행하면 'Not importing host CA"
@@ -1156,10 +1206,14 @@ cmd_doctor() {
     fi
 
     d_head "3. Wine 프리픽스 / Wine prefix"
-    local pfx
-    pfx="$(target_prefix 2>/dev/null || true)"
+    local pfx why line; why="$(mktemp)"
+    # die 는 서브셸을 끝내므로 || 는 치환 바깥에 둬야 한다.
+    pfx="$(target_prefix 2>"$why")" || pfx=""
     if [ -z "$pfx" ]; then
         d_bad "프리픽스를 찾지 못했습니다 / prefix not found  →  OW_PREFIX=... $(shell_path "$SELF") install"
+        # 못 찾음, 여러 개, 잘못된 OW_PREFIX 중 무엇인지 원래 오류로 알린다.
+        while IFS= read -r line; do d_info "$line"; done \
+            < <(sed 's/^\x1b\[[0-9;]*m[^ ]*\x1b\[0m //' "$why")
     else
         d_ok "프리픽스 / prefix: $pfx"
         if cert_installed "$pfx"; then
@@ -1190,6 +1244,7 @@ cmd_doctor() {
             d_bad "프리픽스 안에서 gamescale64.dll 을 찾지 못했습니다 / not found in this prefix"
         fi
     fi
+    rm -f "$why"
 
     d_head "4. 실행 중인 세션 / running sessions"
     local live; live="$(live_sessions)"
@@ -1220,6 +1275,41 @@ cmd_doctor() {
     fi
 }
 
+# install 로 준비한 프리픽스인지. 교차서명 인증서가 있거나 기록에 있으면 그렇게 본다.
+# 인증서를 먼저 보므로 forget 했거나 기록을 잃은 프리픽스도 계속 동작한다. 백업 파일은
+# uninstall 뒤에도 남으므로 근거로 쓰지 않는다.
+is_installed_prefix() {
+    local p
+    cert_installed "$1" && return 0
+    load_records || true    # 읽기만 한다. 기록이 손상됐어도 게임 실행은 막지 않는다.
+    for p in "${RECORDS[@]}"; do
+        [[ "$p" == "$1" || "$p" -ef "$1" ]] && return 0
+    done
+    return 1
+}
+
+# run 의 매 실행 정리. 되돌릴 수 없는 삭제는 하지 않되, 게임 실행은 막지 않는다.
+purge_before_run() {
+    local pfx="$1" bak="$1/system.reg.bak-overwatch-nexon-fix"
+    self_signed_root_present "$pfx" || return 0
+    if ! is_installed_prefix "$pfx"; then
+        warn "install 하지 않은 프리픽스라 레지스트리를 바꾸지 않습니다. 이대로는 픽스가 동작하지 않습니다.
+   Not installed on this prefix, so its registry is left alone; the fix will not work until you run:
+     OW_PREFIX=$(shell_path "$pfx") $(shell_path "$SELF") install"
+        return 0
+    fi
+    # install 때 바꿀 것이 없었던 프리픽스에는 백업이 없다.
+    if [ ! -f "$bak" ]; then
+        if ! cp "$pfx/system.reg" "$bak"; then
+            rm -f "$bak"
+            warn "백업하지 못해 자체서명 G4 를 지우지 않습니다 / backup failed; self-signed G4 not removed: $bak"
+            return 0
+        fi
+        echo "     백업 / backup: $bak"
+    fi
+    purge_self_signed_root "$pfx"
+}
+
 cmd_run() {
     [ $# -gt 0 ] || die "run 뒤에 실행할 명령이 없습니다 / no command given after 'run'.
    Steam 실행 옵션이라면 '%command%' 를 함께 넣어야 합니다."
@@ -1234,7 +1324,7 @@ cmd_run() {
     # 않고 경고만 한다.
     if [ -z "$(live_sessions)" ]; then
         local pfx; pfx="$(target_prefix)"
-        purge_self_signed_root "$pfx"
+        purge_before_run "$pfx"
     fi
     warn_live_sessions
 
@@ -1316,7 +1406,7 @@ report_unrecorded_prefixes() {
 
 cmd_uninstall() {
     local p t targets=() others=() failed=() remaining=()
-    load_records
+    require_records
     # OW_PREFIX 가 있으면 그곳만, 없으면 기록된 모든 프리픽스를 되돌린다.
     if [ -n "${OW_PREFIX:-}" ] || [ ${#RECORDS[@]} -eq 0 ]; then
         t="$(resolve_prefix)"
@@ -1375,7 +1465,7 @@ cmd_uninstall() {
 cmd_forget() {
     [ $# -eq 1 ] && [ -n "$1" ] || die "기록을 지울 프리픽스 경로 하나를 주세요 / usage: forget <prefix>"
     local want="$1" p rest=()
-    load_records
+    require_records
     in_list "$want" "${RECORDS[@]}" || want="$(readlink -m -- "$want")"
     in_list "$want" "${RECORDS[@]}" || die "기록에 없는 경로입니다 / not a recorded prefix: $1"
     for p in "${RECORDS[@]}"; do

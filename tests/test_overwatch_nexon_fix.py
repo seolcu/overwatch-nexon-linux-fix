@@ -575,6 +575,11 @@ class OverwatchNexonFixTests(unittest.TestCase):
         self.assertIn("missing", res.stdout)
 
         # run with OW_PREFIX=Prefix Two must purge SELF_SIGNED_G4 from Prefix Two and pass env/args
+        # (설치한 뒤 게임이 자체서명 G4 를 다시 넣은 상태)
+        res = run_cmd([str(SCRIPT), "install"], env=env2)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        with (pfx2 / "system.reg").open("a", encoding="utf-8") as f:
+            f.write("\n" + format_wine_reg_cert_section("Root", SELF_SIGNED_G4, g4_der))
         res = run_cmd(
             [str(SCRIPT), "run", "bash", "-c", 'echo "ENV=$PRESSURE_VESSEL_IMPORT_CA_CERTS ARG=$1"', "_", "ok"],
             env=env2,
@@ -586,7 +591,9 @@ class OverwatchNexonFixTests(unittest.TestCase):
         res = self.run_sourced(f'self_signed_root_present "{pfx2}"', env=env)
         self.assertNotEqual(res.returncode, 0, "cmd_run did not purge self-signed G4 from OW_PREFIX")
 
-        # uninstall Prefix One restores original system.reg and removes STATE_DIR
+        # uninstall restores original system.reg; reverting the last one removes STATE_DIR
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env2)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         res = run_cmd([str(SCRIPT), "uninstall"], env=env1)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         res = self.run_sourced(f'self_signed_root_present "{pfx1}"', env=env)
@@ -989,6 +996,246 @@ class OverwatchNexonFixTests(unittest.TestCase):
             command, sub = line.split("→")[-1].strip().rsplit(" ", 1)
             res = run_cmd(["sh", "-c", f"printf '%s' {command}"], env=env)
             self.assertEqual(res.stdout, str(copy.resolve()), line)
+
+    def add_self_signed_root(self, pfx: Path):
+        der = pem_to_der(extract_host_self_signed_g4())
+        with (pfx / "system.reg").open("a", encoding="utf-8") as f:
+            f.write("\n" + format_wine_reg_cert_section("Root", SELF_SIGNED_G4, der))
+
+    def has_self_signed_root(self, pfx: Path):
+        return f"Root\\\\Certificates\\\\{SELF_SIGNED_G4}" in (pfx / "system.reg").read_text(encoding="utf-8")
+
+    def run_game(self, env, pfx=None):
+        """run 으로 감싼 명령이 실제로 실행됐는지까지 확인하고 결과를 돌려준다."""
+        if pfx is not None:
+            env = dict(env, OW_PREFIX=str(pfx))
+        res = run_cmd([str(SCRIPT), "run", "echo", "GAME STARTED"], env=env)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("GAME STARTED", res.stdout)
+        return res
+
+    def test_run_leaves_never_installed_prefix_alone(self):
+        env, _ = self.cli_env()
+        other, never = self.root.resolve() / "other", self.root.resolve() / "never pfx"
+        self.install(env, other)
+        never.mkdir()
+        (never / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        self.add_self_signed_root(never)
+        before = (never / "system.reg").read_bytes()
+        res = self.run_game(env, never)
+        self.assertEqual((never / "system.reg").read_bytes(), before)
+
+        # 안내한 명령으로 설치하면 되돌릴 수 있다.
+        hint = next(l for l in res.stderr.splitlines() if l.endswith(" install"))
+        res = run_cmd(["sh", "-c", hint.strip()], env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(self.has_self_signed_root(never))
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(self.has_self_signed_root(never))
+
+        # 제거한 뒤에는 백업 파일이 남아 있어도 설치한 곳이 아니다.
+        before = (never / "system.reg").read_bytes()
+        self.run_game(env, never)
+        self.assertEqual((never / "system.reg").read_bytes(), before)
+
+    def test_run_still_purges_installed_prefixes(self):
+        env, state = self.cli_env()
+        base = self.root.resolve()
+        pfx, moved, link = base / "pfx", base / "moved", base / "link"
+
+        def check(use):
+            self.add_self_signed_root(pfx)
+            self.run_game(env, use)
+            self.assertFalse(self.has_self_signed_root(pfx))
+
+        self.install(env, pfx)
+        link.symlink_to(pfx)
+        for use in (None, pfx, link):
+            with self.subTest("recorded", use=use):
+                check(use)
+        with self.subTest("state of an older version"):
+            (state / "prefixes").unlink()
+            check(None)
+        with self.subTest("recorded, certificate lost, path became a symlink"):
+            (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+            pfx.rename(moved)
+            pfx.symlink_to(moved)
+            check(pfx)
+        with self.subTest("damaged record does not block the game"):
+            (state / "prefixes").write_bytes(b"")
+            check(None)
+            (state / "prefixes").unlink()
+        with self.subTest("forgotten"):
+            shutil.rmtree(state)
+            self.install(env, pfx)
+            res = run_cmd([str(SCRIPT), "forget", str(moved)], env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(state.exists())
+            check(pfx)
+
+    def test_run_backs_up_installed_prefix_without_backup(self):
+        # 이미 준비된 프리픽스에 install 하면 바꿀 것이 없어 백업도 없다.
+        env, _ = self.cli_env()
+        pfx = self.root.resolve() / "prepared"
+        self.make_installed_prefix(pfx)
+        backup = pfx / "system.reg.bak-overwatch-nexon-fix"
+        backup.unlink()
+        res = run_cmd([str(SCRIPT), "install"], env=dict(env, OW_PREFIX=str(pfx)))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(backup.exists())
+        self.add_self_signed_root(pfx)
+        self.run_game(env)
+        self.assertFalse(self.has_self_signed_root(pfx))
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(self.has_self_signed_root(pfx), "run removed it without a backup")
+
+    def damage(self, state, kind, a, c):
+        record = state / "prefixes"
+        if kind == "unreadable":
+            record.chmod(0o000)
+        elif kind == "truncated":
+            record.write_text(f"{a}\0{c}", encoding="utf-8")
+            (state / "prefix").write_text(f"{a}\n", encoding="utf-8")
+        elif kind == "line-based":
+            record.write_text(f"{a}\n{c}\n", encoding="utf-8")
+        elif kind == "empty":
+            record.write_bytes(b"")
+        elif kind == "zero-filled":
+            record.write_bytes(b"\0" * 64)
+
+    def test_damaged_record_is_kept_and_printed_recovery_works(self):
+        env, state = self.cli_env()
+        for kind in ("unreadable", "truncated", "line-based", "empty", "zero-filled"):
+            if kind == "unreadable" and os.geteuid() == 0:
+                continue
+            for action in ("uninstall", "install"):
+                with self.subTest(kind=kind, action=action):
+                    a, c = (self.root.resolve() / f"{kind} {action} {n}" for n in "AC")
+                    self.install(env, a)
+                    self.install(env, c)
+                    self.damage(state, kind, a, c)
+                    res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    self.assertNotIn("제거 완료", res.stdout)
+                    self.assertTrue(self.has_cross_cert(a) and self.has_cross_cert(c))
+                    self.assertTrue((state / "prefixes").exists())
+
+                    # 안내한 명령을 그대로 실행한다.
+                    lines = [l.strip() for l in res.stderr.splitlines()]
+                    move = next(l for l in lines if l.startswith("mv "))
+                    step = next(l for l in lines if l.endswith(f" {action}")).split(": ", 1)[1]
+                    self.assertEqual(run_cmd(["sh", "-c", move], env=env).returncode, 0)
+                    for pfx in (a, c):
+                        res = run_cmd(["sh", "-c", step.replace("<prefix>", f"'{pfx}'")], env=env)
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                    if action == "install":
+                        res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertFalse(self.has_cross_cert(a) or self.has_cross_cert(c))
+                    self.assertFalse(state.exists())
+
+    def test_unreadable_record_recovers_with_printed_chmod(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can read everything")
+        env, state = self.cli_env()
+        a, c = self.root.resolve() / "A", self.root.resolve() / "C"
+        for name in ("prefixes", "prefix"):
+            with self.subTest(name):
+                self.install(env, a)
+                self.install(env, c)
+                if name == "prefix":  # 이전 버전의 상태. 자동 탐색으로는 다른 곳(A)만 찾는다.
+                    (state / "prefixes").unlink()
+                    (a / "drive_c").mkdir()
+                    (a / "drive_c" / "gamescale64.dll").write_bytes(b"MZ")
+                (state / name).chmod(0o000)
+                res = run_cmd([str(SCRIPT), "uninstall"], env=dict(env, WINEPREFIX=str(a)))
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertTrue(self.has_cross_cert(a) and self.has_cross_cert(c))
+                hint = next(l for l in res.stderr.splitlines() if l.strip().startswith("chmod "))
+                self.assertEqual(run_cmd(["sh", "-c", hint.strip()], env=env).returncode, 0)
+                res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(self.has_cross_cert(c))
+                self.assertEqual(self.has_cross_cert(a), name == "prefix")
+
+    def test_other_commands_do_not_lose_a_damaged_record(self):
+        env, state = self.cli_env()
+        a, c, new = (self.root.resolve() / n for n in ("A", "C", "new"))
+        self.install(env, a)
+        self.install(env, c)
+        new.mkdir()
+        (new / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        self.damage(state, "line-based", a, c)
+        before = {n: (state / n).read_bytes() for n in ("prefixes", "prefix")}
+        for args, extra, code in (
+            (["install"], {"OW_PREFIX": str(new)}, 1),
+            (["forget", str(c)], {}, 1),
+            (["uninstall"], {"OW_PREFIX": str(a)}, 1),
+            (["status"], {}, 0),
+            (["doctor"], {}, 1),
+            (["run", "true"], {}, 0),
+        ):
+            with self.subTest(args[0]):
+                res = run_cmd([str(SCRIPT), *args], env=dict(env, **extra))
+                self.assertEqual({n: (state / n).read_bytes() for n in before if (state / n).exists()}, before)
+                self.assertEqual(res.returncode, code, res.stdout + res.stderr)
+        self.assertFalse(self.has_cross_cert(new))
+        self.assertTrue(self.has_cross_cert(a) and self.has_cross_cert(c))
+
+    def test_failed_record_write_keeps_the_old_record(self):
+        env, state = self.cli_env()
+        a, b = self.root.resolve() / "A", self.root.resolve() / "B"
+        self.install(env, a)
+        before = (state / "prefixes").read_bytes()
+        b.mkdir()
+        (b / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        # 파일 크기 제한으로 가득 찬 디스크를 흉내 낸다.
+        res = run_cmd(
+            ["bash", "-c", 'trap "" XFSZ; ulimit -f 0; exec "$0" install', str(SCRIPT)],
+            env=dict(env, OW_PREFIX=str(b)),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual((state / "prefixes").read_bytes(), before)
+
+    def test_doctor_without_prefix_explains_and_finishes(self):
+        env, _ = self.cli_env()
+        compat = Path(env["HOME"]) / ".local/share/Steam/steamapps/compatdata"
+        cases = [({}, "gamescale64.dll 이 있는 Wine 프리픽스를 찾지 못했습니다"),
+                 ({"OW_PREFIX": str(self.root / "nope")}, "no system.reg")]
+        for extra, reason in cases + [({}, "multiple prefixes found")]:
+            if reason.startswith("multiple"):
+                for n in "12":
+                    (compat / n / "pfx").mkdir(parents=True)
+                    (compat / n / "pfx" / "system.reg").write_text("WINE REGISTRY Version 2\n")
+                    (compat / n / "pfx" / "gamescale64.dll").write_bytes(b"MZ")
+            with self.subTest(reason):
+                res = run_cmd([str(SCRIPT), "doctor"], env=dict(env, **extra))
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertIn("prefix not found", res.stdout)
+                self.assertIn(reason, res.stdout)
+                self.assertIn("4. 실행 중인 세션", res.stdout)
+                self.assertIn("5. 환경 / environment", res.stdout)
+                # 실패 수는 출력된 ✗ 수와 같다 (신뢰 목록 없음, 프리픽스 없음).
+                self.assertEqual(res.stdout.count("✗"), 2, res.stdout)
+                self.assertIn("2 check(s) failed", res.stderr)
+
+    def test_doctor_counts_steam_runtime_failure_once(self):
+        env, _ = self.cli_env()
+        pfx = self.root.resolve() / "pfx"
+        self.install(env, pfx)
+        runner = Path(env["XDG_DATA_HOME"]) / "umu" / "steamrt4" / "run"
+        runner.parent.mkdir(parents=True)
+        failed = []
+        for code in (0, 1):
+            runner.write_text(f"#!/bin/sh\nexit {code}\n", encoding="utf-8")
+            runner.chmod(0o755)
+            res = run_cmd([str(SCRIPT), "doctor"], env=env)
+            self.assertIn("2b. Steam Linux Runtime", res.stdout)
+            self.assertEqual("fails inside the container" in res.stdout, code == 1)
+            failed.append(int(re.search(r"(\d+) check\(s\) failed", res.stderr).group(1)))
+        self.assertEqual(failed[1] - failed[0], 1)
 
 
 if __name__ == "__main__":
