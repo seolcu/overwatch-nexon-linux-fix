@@ -316,11 +316,16 @@ prefix, so earlier ones are just reported when auto-detection finds them; revert
 with the printed command. Prefixes outside the searched locations are not reported, so
 pass them with `OW_PREFIX` yourself.
 
-Even if the backup file is empty (an earlier version could leave one when the disk was
-full), `uninstall` removes the cross-signed certificate. It exits with status `1` only when
+Even if the backup file is empty or damaged (an earlier version could leave one when the
+disk was full), `uninstall` removes the cross-signed certificate. It exits with status `1` only when
 the original state cannot be restored: the certificate is there but the self-signed one is
-gone (`install` warns about this too). Put a good copy of the backup in place of the empty
+gone (`install` warns about this too). Put a good copy of the backup in place of that
 file if you have one, then run `uninstall` again; without one, that just clears the record.
+While the original state can still be determined, `install` and `run` make a new backup and
+keep the damaged file as `system.reg.bak-overwatch-nexon-fix.damaged` (with `.1`, `.2` … added
+if that name is taken), or tell you if they cannot. A backup cut off where a value happens to
+be complete, even in the middle of a line, looks like an intact one, so it cannot be reported;
+a cut inside the self-signed certificate entry is still detected.
 
 If you moved or deleted a prefix, the record of the old path remains and `uninstall`
 keeps failing. Revert a moved prefix with `OW_PREFIX=/new/path ... uninstall`, then drop
@@ -339,6 +344,11 @@ or cut off, `install`, `uninstall` and `forget` change nothing and exit with sta
 Follow the printed steps: fix the permissions, or move the damaged record aside and run
 `OW_PREFIX=/path ... uninstall` (or `install` to keep using it) for every prefix you
 installed to. `run` is not blocked by this.
+
+`install`, `uninstall` and `forget` run one at a time. If another one is running, they wait
+for it, and after two minutes they exit with status `1` without changing anything. `run`
+never waits. On filesystems without lock support you only get a warning, so do not run them
+at the same time there.
 
 **Remember to remove the wrapper from your launcher's settings too.**
 
