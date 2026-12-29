@@ -691,35 +691,68 @@ cross_entry_present() {
         "$1/system.reg" 2>/dev/null
 }
 
-# 백업이 비었거나, 쓰다가 끊긴 것이 확실하고 자체서명 G4 도 들어 있지 않으면 0.
-# Wine 과 이 스크립트는 항상 줄바꿈으로 끝맺는다. 하지만 줄바꿈만 없는 파일은 사람이 고친
-# 것일 수 있으므로, 마지막 줄이 문법상 끝나지 않은 경우만 잘린 것으로 본다. 줄 경계나
-# 값이 완성된 자리에서 잘린 파일은 정상 파일과 구별할 수 없어 그대로 믿는다.
+# 백업이 손상됐으면 0: 비었거나, 쓰다가 끊긴 것이 확실하거나, 자체서명 G4 항목이 깨졌을 때.
+# 온전한 G4 가 들어 있으면 되돌릴 수 있으므로 손상으로 보지 않는다.
+# - Wine 은 hex 를 두 자리, dword 를 여덟 자리로 쓰고 항상 줄바꿈으로 끝맺으며 NUL 을 쓰지
+#   않는다 (server/registry.c: dump_value). 다른 도구나 사람은 `dword:1` 처럼 쓸 수 있고
+#   끝의 줄바꿈만 빠뜨릴 수도 있으므로, 줄바꿈 없는 마지막 줄이 덜 쓰인 경우만 본다.
+# - Wine 은 지문이 키 이름과 다른 인증서를 무시한다 (crypt32/regstore.c). 그런 G4 항목은
+#   정상적으로 있을 수 없고, 되돌려도 쓸모가 없다.
+# - 값이 완성된 자리에서 잘린 파일은 정상 파일과 구별할 수 없어 그대로 믿는다.
 backup_damaged() {
     local bak="$1/system.reg.bak-overwatch-nexon-fix"
     [ -f "$bak" ] || return 1
     [ -s "$bak" ] || return 0
-    OW_BAK="$bak" python3 - <<'PY' 2>/dev/null || return 1
+    OW_BAK="$bak" OW_THUMB="$SELF_SIGNED_G4" python3 - <<'PY' 2>/dev/null || return 1
 import os, re
 with open(os.environ["OW_BAK"], "rb") as f:
     data = f.read()
 last = data[data.rfind(b"\n") + 1:]
 string = rb'"(?:[^"\\]|\\.)*'                 # 닫히지 않은 문자열
+half = rb"(?:[0-9a-fA-F]{2},)*(?:[0-9a-fA-F]|(?<=,)\\?)"  # 쉼표나 바이트 반쪽에서 끊긴 hex
 name = rb"(?:@|" + string + rb'")'
-cut = (
-    re.search(rb",\\\r?\n *\Z", data[-64:])                               # 이어질 줄이 없음
+root = ("[Software\\\\Microsoft\\\\SystemCertificates\\\\Root\\\\Certificates\\\\%s]"
+        % os.environ["OW_THUMB"]).lower().encode()
+check = (
+    b"\n" + root in data.lower()                                          # 아래에서 지문을 본다
+    or data.endswith(b"\0" * 4)                                           # NUL 로 채워진 끝
+    or re.search(rb",\\\r?\n *\Z", data[-64:])                               # 이어질 줄이 없음
     or (last and last == data and b"WINE REGISTRY Version ".startswith(last))
     or re.fullmatch(rb"\[(?:[^\]\\]|\\.)*\\?", last)                       # [키
     or re.fullmatch(string + rb"\\?", last)                                # "이름
     or re.fullmatch(string + rb'"=?', last)                                # "이름"=
     or re.fullmatch(name + rb"=(?:[a-z]+|(?:str|hex)\([0-9a-f]*\)?|str\([0-9a-f]+\):|dword:)", last)
     or re.fullmatch(name + rb"=(?:str\([0-9a-f]+\):)?" + string + rb"\\?", last)
-    or re.fullmatch(name + rb"=hex(?:\([0-9a-f]+\))?:[0-9a-f,]*,\\?", last)
-    or re.fullmatch(rb"  [0-9a-f,]*,\\?", last)                            # hex 이어지는 줄
+    or re.fullmatch(name + rb"=dword:[0-9a-fA-F]{1,7}", last)
+    or re.fullmatch(name + rb"=hex(?:\([0-9a-f]+\))?:" + half, last)
+    or re.fullmatch(rb"  " + half, last)                            # hex 이어지는 줄
 )
-raise SystemExit(0 if cut else 1)
+raise SystemExit(0 if check else 1)
 PY
     [ "$(_reg_cert_extract "$1" Root "$SELF_SIGNED_G4" sha1 "${bak##*/}")" != "$SELF_SIGNED_G4" ]
+}
+
+# 새 백업으로 바꾸기 전에 손상된 백업의 사본을 남긴다. 쓸 내용이 있을 수 있다. 바꾸기 전에
+# 멈춰도 백업이 사라지지 않도록 옮기지 않고, 전에 남긴 것이나 사용자의 파일은 덮어쓰지 않는다.
+keep_damaged_backup() {
+    local bak="$1" dst="$1.damaged" n=0
+    [ -s "$bak" ] || return 0
+    while [ -e "$dst" ] || [ -L "$dst" ]; do n=$((n + 1)); dst="$bak.damaged.$n"; done
+    if ! ln -T "$bak" "$dst" 2>/dev/null; then
+        # 하드 링크가 안 되면 복사한다. noclobber 로 빈 이름을 먼저 차지한다.
+        if ! (umask 077; set -C; : > "$dst") 2>/dev/null; then
+            dst=""
+        elif ! cp -T "$bak" "$dst" 2>/dev/null; then
+            rm -f "$dst"
+            dst=""
+        fi
+    fi
+    if [ -n "$dst" ]; then
+        echo "     손상된 이전 백업을 남겨 둠 / kept the damaged backup: $dst"
+    else
+        warn "손상된 이전 백업의 사본을 남기지 못하고 새 백업으로 바꿉니다
+   Could not keep a copy of the damaged backup; replacing it with a new one: $bak"
+    fi
 }
 
 # system.reg 백업이 없으면 만든다. 실패하면 1 이고, 불완전한 백업을 남기지 않는다.
@@ -741,8 +774,7 @@ backup_registry() {
         if [ "$damaged" -eq 1 ]; then
             # 남아 있는 교차서명 인증서는 되돌릴 때 지울 대상이다.
             if revert_cert_entries "$1" "$tmp"; then
-                # 잘린 백업에도 쓸 내용이 있을 수 있으니 버리지 않는다.
-                [ ! -s "$bak" ] || ln -T "$bak" "$bak.damaged" 2>/dev/null || true
+                keep_damaged_backup "$bak"
                 mv -T "$tmp" "$bak" && return 0
             fi
         # ln 은 이미 있는 이름을 덮어쓰지 않는다.
@@ -773,12 +805,13 @@ remove_stale_backup_tmp() {
 }
 
 warn_damaged_backup() {
-    warn "기존 백업이 비어 있거나 잘려 있어 자체서명 G4 의 원래 상태를 알 수 없습니다. uninstall 은 교차서명 인증서만 지울 수 있습니다. 온전한 사본이 있으면 이 파일을 바꿔 두세요
-   The existing backup is empty or cut off, so uninstall cannot restore the self-signed G4. Replace it if you have a good copy: $1/system.reg.bak-overwatch-nexon-fix"
+    warn "기존 백업이 비어 있거나 손상돼 자체서명 G4 의 원래 상태를 알 수 없습니다. uninstall 은 교차서명 인증서만 지울 수 있습니다. 온전한 사본이 있으면 이 파일을 바꿔 두세요
+   The existing backup is empty or damaged, so uninstall cannot restore the self-signed G4. Replace it if you have a good copy: $1/system.reg.bak-overwatch-nexon-fix"
 }
 
 # 프리픽스에 필요한 두 가지를 한꺼번에 맞춘다: 교차서명 인증서 설치 + 자체서명 G4 제거.
-# $2 는 backup_registry 참고.
+# $2 는 backup_registry 참고. $3 은 백업한 뒤 레지스트리를 바꾸기 전에 부를 함수다. 그 전에
+# 막힌 install 은 기록하지 않아야, 기록이 있으면 바꾼 적이 있다고 볼 수 있다.
 prepare_prefix() {
     local pfx="$1"
     local reg="$pfx/system.reg" need_cert=0 need_purge=0
@@ -789,6 +822,7 @@ prepare_prefix() {
         msg "프리픽스는 이미 준비돼 있습니다 / prefix already prepared"
         if backup_damaged "$pfx"; then warn_damaged_backup "$pfx"; fi
         remove_stale_backup_tmp "$pfx"
+        "${3:-:}" "$pfx"
         return
     fi
     if pgrep -x wineserver >/dev/null 2>&1; then
@@ -806,6 +840,7 @@ prepare_prefix() {
         echo "     백업 / backup: $reg.bak-overwatch-nexon-fix"
     fi
     remove_stale_backup_tmp "$pfx"
+    "${3:-:}" "$pfx"
     if [ "$need_cert" -eq 1 ]; then install_cert "$pfx"; fi
     purge_self_signed_root "$pfx"
 }
@@ -910,7 +945,7 @@ for h in heads:
             out.append("\n")
         if out and out[-1].strip():
             out.append("\n")
-        out.extend(saved[h])
+        out.extend(l for l in saved[h] if "\0" not in l)    # 백업 끝에 채워진 NUL
 
 fd, tmp = tempfile.mkstemp(prefix=".system.reg.tmp-", dir=os.path.dirname(reg) or ".")
 try:
@@ -947,9 +982,9 @@ cmd_install() {
     mkdir -p "$(dirname "$STATE_DIR")"
     lock_records
     mkdir -p "$STATE_DIR"
+    require_records
     if find_record "$pfx"; then recorded=1; fi
-    record_prefix "$pfx"
-    prepare_prefix "$pfx" "$recorded"
+    prepare_prefix "$pfx" "$recorded" record_prefix
     build_certdir
     local self_cmd; self_cmd="$(shell_path "$SELF")"
     cat <<EOF
@@ -1606,8 +1641,8 @@ uninstall_prefix() {
    The cross-certificate is also in the backup, so it was kept; it may predate the install (harmless): $pfx"
         fi
         if [ "$lost" -eq 1 ]; then
-            warn "자체서명 G4 는 되돌리지 못했습니다 (백업이 비어 있거나 잘려 있음). 교차서명 인증서는 지웠습니다. 온전한 백업 사본이 있으면 그 파일을 바꾼 뒤, 없으면 그대로 uninstall 을 한 번 더 실행해 기록을 정리하세요
-   The self-signed G4 could not be restored (the backup is empty or cut off); the cross-certificate was removed. Put a good copy in its place if you have one, then run uninstall again (without one, that just clears the record): $bak"
+            warn "자체서명 G4 는 되돌리지 못했습니다 (백업이 비어 있거나 손상됨). 교차서명 인증서는 지웠습니다. 온전한 백업 사본이 있으면 그 파일을 바꾼 뒤, 없으면 그대로 uninstall 을 한 번 더 실행해 기록을 정리하세요
+   The self-signed G4 could not be restored (the backup is empty or damaged); the cross-certificate was removed. Put a good copy in its place if you have one, then run uninstall again (without one, that just clears the record): $bak"
             return 1
         fi
     else
