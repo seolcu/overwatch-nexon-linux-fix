@@ -332,7 +332,10 @@ require_records() {
     local self bad aside p
     self="$(shell_path "$SELF")"
     bad="$(shell_path "$BAD_RECORD")"
-    aside="$(shell_path "$STATE_DIR.$(basename "$BAD_RECORD").broken")"
+    # 전에 옮겨 둔 기록을 덮어쓰지 않는 이름을 고른다.
+    aside="$STATE_DIR.$(basename "$BAD_RECORD").broken"
+    while [ -e "$aside" ]; do aside="$aside.1"; done
+    aside="$(shell_path "$aside")"
     warn "설치 기록을 읽을 수 없거나 손상됐습니다. 아무것도 바꾸지 않았습니다.
    The install record is unreadable or damaged; nothing was changed: $BAD_RECORD"
     {
@@ -340,7 +343,7 @@ require_records() {
             echo "   권한 문제라면 아래 명령 뒤에 다시 실행하세요 / if it is a permission problem, run this and retry:"
             echo "     chmod u+r $bad"
             echo "   그래도 안 되면 / if that does not help:"
-        elif [ -s "$BAD_RECORD" ]; then
+        elif [ -f "$BAD_RECORD" ] && [ -s "$BAD_RECORD" ]; then
             echo "   남아 있는 내용 (잘린 경로가 있을 수 있음) / what is left (a path may be cut off):"
             tr '\0' '\n' < "$BAD_RECORD" | sed '/^$/d; s/^/     /'
             echo
@@ -641,6 +644,15 @@ except BaseException:
 PY
 }
 
+# system.reg 백업이 없으면 만든다. 실패하면 1 이고, 불완전한 백업을 남기지 않는다.
+backup_registry() {
+    local bak="$1/system.reg.bak-overwatch-nexon-fix"
+    [ -f "$bak" ] && return 0
+    cp "$1/system.reg" "$bak.tmp" && mv -T "$bak.tmp" "$bak" && return 0
+    rm -f "$bak.tmp"
+    return 1
+}
+
 # 프리픽스에 필요한 두 가지를 한꺼번에 맞춘다: 교차서명 인증서 설치 + 자체서명 G4 제거.
 prepare_prefix() {
     local pfx="$1"
@@ -658,7 +670,9 @@ prepare_prefix() {
    강제 종료: pkill -x wineserver"
     fi
 
-    cp -n "$reg" "$reg.bak-overwatch-nexon-fix" 2>/dev/null || true
+    backup_registry "$pfx" \
+        || die "백업하지 못해 레지스트리를 바꾸지 않고 멈춥니다. 쓰기 권한과 디스크 공간을 확인하세요.
+   Backup failed; the registry was not changed. Check permissions and disk space: $pfx"
     echo "     백업 / backup: $reg.bak-overwatch-nexon-fix"
     if [ "$need_cert" -eq 1 ]; then install_cert "$pfx"; fi
     purge_self_signed_root "$pfx"
@@ -1291,23 +1305,25 @@ is_installed_prefix() {
 # run 의 매 실행 정리. 되돌릴 수 없는 삭제는 하지 않되, 게임 실행은 막지 않는다.
 purge_before_run() {
     local pfx="$1" bak="$1/system.reg.bak-overwatch-nexon-fix"
-    self_signed_root_present "$pfx" || return 0
     if ! is_installed_prefix "$pfx"; then
         warn "install 하지 않은 프리픽스라 레지스트리를 바꾸지 않습니다. 이대로는 픽스가 동작하지 않습니다.
    Not installed on this prefix, so its registry is left alone; the fix will not work until you run:
      OW_PREFIX=$(shell_path "$pfx") $(shell_path "$SELF") install"
         return 0
     fi
+    self_signed_root_present "$pfx" || return 0
     # install 때 바꿀 것이 없었던 프리픽스에는 백업이 없다.
     if [ ! -f "$bak" ]; then
-        if ! cp "$pfx/system.reg" "$bak"; then
-            rm -f "$bak"
+        if ! backup_registry "$pfx"; then
             warn "백업하지 못해 자체서명 G4 를 지우지 않습니다 / backup failed; self-signed G4 not removed: $bak"
             return 0
         fi
         echo "     백업 / backup: $bak"
     fi
-    purge_self_signed_root "$pfx"
+    # 새 파일을 다 쓴 뒤 교체하므로 실패해도 system.reg 는 그대로다.
+    purge_self_signed_root "$pfx" 2>/dev/null \
+        || warn "자체서명 G4 를 지우지 못했습니다. 이대로는 픽스가 동작하지 않을 수 있습니다. 쓰기 권한과 디스크 공간을 확인하세요.
+   Could not remove the self-signed G4; the fix may not work. Check permissions and disk space: $pfx"
 }
 
 cmd_run() {
@@ -1323,8 +1339,13 @@ cmd_run() {
     # 레지스트리를 wineserver 가 자기 메모리 상태로 덮어쓸 수 있으므로 그때는 건드리지
     # 않고 경고만 한다.
     if [ -z "$(live_sessions)" ]; then
-        local pfx; pfx="$(target_prefix)"
-        purge_before_run "$pfx"
+        local pfx
+        if pfx="$(target_prefix)"; then
+            purge_before_run "$pfx"
+        else
+            warn "프리픽스를 정하지 못해 레지스트리를 확인하지 않고 실행합니다. 픽스가 동작하지 않을 수 있습니다.
+   No prefix selected; launching without checking the registry. The fix may not work."
+        fi
     fi
     warn_live_sessions
 
@@ -1381,6 +1402,11 @@ uninstall_prefix() {
             return 1
         fi
         msg "프리픽스의 인증서 항목 복원 / prefix certificate entries restored: $pfx"
+        # 설치 전부터 있었거나, 설치 뒤에 다시 만든 백업(purge_before_run)이다. 구별할 수 없다.
+        if cert_installed "$pfx"; then
+            warn "교차서명 인증서는 백업에도 있어 남겨 두었습니다. 설치 전부터 있던 것인지 알 수 없습니다 (무해합니다)
+   The cross-certificate is also in the backup, so it was kept; it may predate the install (harmless): $pfx"
+        fi
     else
         warn "백업이 없어 레지스트리는 그대로 둡니다 (교차서명 인증서는 무해합니다)
    No backup found; leaving the registry as is (the certificate is harmless): $pfx"

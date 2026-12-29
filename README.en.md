@@ -66,7 +66,8 @@ chmod +x overwatch-nexon-linux-fix.sh
    (non-Steam shortcuts), Lutris, Bottles, Heroic and plain wine, looking for the
    prefix that contains `gamescale64.dll`.
 2. **Installs the cross-signed certificate into the prefix and builds a trust list.**
-   The prefix registry is backed up to `system.reg.bak-overwatch-nexon-fix` first.
+   The prefix registry is backed up to `system.reg.bak-overwatch-nexon-fix` first; if
+   the backup fails, `install` stops without changing it.
    The trust list is built under `~/.local/share/overwatch-nexon-fix/certs`; the
    system trust store is never touched.
 
@@ -97,7 +98,9 @@ launched process — which is exactly what keeps your system untouched.
 On every launch the wrapper also removes the self-signed certificate if the game put it
 back into the prefix. It does not change the registry of a prefix you never ran `install`
 on; it prints a warning and runs the command anyway. The fix does not work in that case,
-so run `install` first.
+so run `install` first. It also warns and runs the command if no prefix can be selected or
+the certificate cannot be removed. If a Wine session is already running, the prefix is not
+checked and the warning is only about that session.
 
 The wrapper command is the same for every launcher:
 
@@ -297,7 +300,8 @@ Not this bug. This script only addresses `0xE01300B0`, where the game never star
 
 Reverts only the certificate entries the script changed in the prefix registry (using
 the backup as the reference) and removes the trust list. The rest of the registry,
-including everything written since `install`, is left as it is.
+including everything written since `install`, is left as it is. If the backup also contains
+the cross-certificate, it may predate the install, so it is kept and you are told.
 
 If you ran `install` on several prefixes, one `uninstall` reverts every recorded one.
 With `OW_PREFIX`, only that prefix is reverted. If any are left, they are listed and

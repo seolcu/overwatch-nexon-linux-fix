@@ -57,7 +57,8 @@ chmod +x overwatch-nexon-linux-fix.sh
 1. **오버워치 Wine 프리픽스를 찾습니다.** Steam(비스팀 게임), Lutris, Bottles,
    Heroic, 순정 wine 위치를 훑어 `gamescale64.dll` 이 있는 프리픽스를 찾습니다.
 2. **교차서명 인증서를 프리픽스에 넣고, 신뢰 목록을 만듭니다.** 프리픽스
-   레지스트리는 수정 전에 `system.reg.bak-overwatch-nexon-fix` 로 백업합니다.
+   레지스트리는 수정 전에 `system.reg.bak-overwatch-nexon-fix` 로 백업하고, 백업하지
+   못하면 바꾸지 않고 멈춥니다.
    신뢰 목록은 `~/.local/share/overwatch-nexon-fix/certs` 에 생성되며 시스템은
    건드리지 않습니다.
 
@@ -87,7 +88,9 @@ OW_PREFIX=/경로/to/prefix ./overwatch-nexon-linux-fix.sh install
 
 래퍼는 게임이 프리픽스에 다시 넣은 자체서명 인증서도 실행할 때마다 지웁니다.
 `install` 하지 않은 프리픽스의 레지스트리는 바꾸지 않고, 경고만 한 뒤 명령을 그대로
-실행합니다. 이때는 픽스가 동작하지 않으니 먼저 `install` 하세요.
+실행합니다. 이때는 픽스가 동작하지 않으니 먼저 `install` 하세요. 프리픽스를 정하지
+못하거나 인증서를 지우지 못해도 경고한 뒤 실행합니다. 이미 실행 중인 Wine 세션이 있으면
+프리픽스는 확인하지 않고, 그 세션에 대해서만 경고합니다.
 
 래퍼 명령은 어느 런처에서든 같습니다.
 
@@ -286,7 +289,8 @@ sudo update-ca-certificates
 
 프리픽스 레지스트리에서 스크립트가 바꾼 인증서 항목만 백업을 기준으로 되돌리고
 신뢰 목록을 지웁니다. `install` 이후에 기록된 것을 포함해 나머지 레지스트리는 그대로
-둡니다.
+둡니다. 백업에도 교차서명 인증서가 있으면 설치 전부터 있던 것일 수 있어 남겨 두고
+알려 줍니다.
 
 `install` 을 여러 프리픽스에 했다면 `uninstall` 한 번으로 기록된 곳을 모두 되돌립니다.
 `OW_PREFIX` 를 지정하면 그곳만 되돌립니다. 되돌리지 않은 곳이 남으면 목록을 출력하고

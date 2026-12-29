@@ -1090,6 +1090,99 @@ class OverwatchNexonFixTests(unittest.TestCase):
         res = run_cmd([str(SCRIPT), "uninstall"], env=env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(self.has_self_signed_root(pfx), "run removed it without a backup")
+        # 새 백업에는 교차서명 인증서도 들어 있어 남는다. 그 사실을 알려야 한다.
+        self.assertTrue(self.has_cross_cert(pfx))
+        self.assertIn("cross-certificate is also in the backup", res.stderr)
+
+        # 설치 전 백업이 있으면 인증서까지 되돌리고, 남았다고 알리지 않는다.
+        clean = self.root.resolve() / "clean"
+        self.install(env, clean)
+        res = run_cmd([str(SCRIPT), "uninstall"], env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(self.has_cross_cert(clean))
+        self.assertNotIn("also in the backup", res.stderr)
+
+    def test_run_starts_game_when_prefix_is_unknown(self):
+        env, state = self.cli_env()
+        pfx = self.root.resolve() / "outside"
+        for damaged in (["prefix"], ["prefix", "prefixes"]):
+            with self.subTest(damaged=damaged):
+                shutil.rmtree(state, ignore_errors=True)
+                self.install(env, pfx)
+                self.add_self_signed_root(pfx)
+                before = (pfx / "system.reg").read_bytes()
+                for name in damaged:
+                    (state / name).write_bytes(b"")
+                self.assertIn("No prefix selected", self.run_game(env).stderr)
+                self.assertEqual((pfx / "system.reg").read_bytes(), before)
+        with self.subTest("wrong OW_PREFIX"):
+            res = self.run_game(env, self.root / "nope")
+            self.assertIn("no system.reg", res.stderr)
+            self.assertIn("No prefix selected", res.stderr)
+
+    def test_run_starts_game_when_purge_cannot_write(self):
+        env, _ = self.cli_env()
+        pfx = self.root.resolve() / "pfx"
+        self.install(env, pfx)
+        self.add_self_signed_root(pfx)
+        before, names = (pfx / "system.reg").read_bytes(), sorted(os.listdir(pfx))
+
+        def check(res):
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("GAME STARTED", res.stdout)
+            self.assertIn("Could not remove the self-signed G4", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+            self.assertEqual((pfx / "system.reg").read_bytes(), before)
+            self.assertEqual(sorted(os.listdir(pfx)), names)
+
+        with self.subTest("disk full"):
+            # 가짜 bwrap 의 로그도 제한에 걸리지 않게 로그 없는 것으로 바꾼다.
+            make_stub_bwrap(self.bin_dir)
+            check(run_cmd(
+                ["bash", "-c", 'trap "" XFSZ; ulimit -f 0; exec "$0" run echo "GAME STARTED"', str(SCRIPT)],
+                env=env,
+            ))
+        if os.geteuid() != 0:
+            with self.subTest("read-only prefix"):
+                pfx.chmod(0o555)
+                try:
+                    check(run_cmd([str(SCRIPT), "run", "echo", "GAME STARTED"], env=env))
+                finally:
+                    pfx.chmod(0o755)
+
+    def test_run_warns_on_never_installed_prefix_without_g4(self):
+        env, _ = self.cli_env()
+        pfx = self.root.resolve() / "never"
+        pfx.mkdir()
+        (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        self.assertIn("Not installed on this prefix", self.run_game(env, pfx).stderr)
+        self.install(env, pfx)
+        self.assertNotIn("Not installed on this prefix", self.run_game(env, pfx).stderr)
+
+    def test_install_stops_when_backup_fails(self):
+        env, _ = self.cli_env()
+        pfx = self.root.resolve() / "pfx"
+        pfx.mkdir()
+        (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        self.add_self_signed_root(pfx)
+        before = (pfx / "system.reg").read_bytes()
+        # 쓰다가 실패해 일부만 남기는 cp
+        fake_cp = self.bin_dir / "cp"
+        fake_cp.write_text('#!/bin/sh\nfor d; do :; done\necho part > "$d"\nexit 1\n', encoding="utf-8")
+        fake_cp.chmod(0o755)
+        res = run_cmd([str(SCRIPT), "install"], env=dict(env, OW_PREFIX=str(pfx)))
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("Backup failed", res.stderr)
+        self.assertNotIn("installed.", res.stdout)
+        self.assertEqual((pfx / "system.reg").read_bytes(), before)
+        self.assertEqual(os.listdir(pfx), ["system.reg"])
+        # 원인을 고치면 그대로 다시 설치하고 되돌릴 수 있다.
+        fake_cp.unlink()
+        for command in ("install", "uninstall"):
+            res = run_cmd([str(SCRIPT), command], env=dict(env, OW_PREFIX=str(pfx)))
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(self.has_self_signed_root(pfx))
+        self.assertFalse(self.has_cross_cert(pfx))
 
     def damage(self, state, kind, a, c):
         record = state / "prefixes"
@@ -1102,12 +1195,16 @@ class OverwatchNexonFixTests(unittest.TestCase):
             record.write_text(f"{a}\n{c}\n", encoding="utf-8")
         elif kind == "empty":
             record.write_bytes(b"")
+        elif kind == "directory":
+            record.unlink()
+            record.mkdir()
         elif kind == "zero-filled":
             record.write_bytes(b"\0" * 64)
 
     def test_damaged_record_is_kept_and_printed_recovery_works(self):
         env, state = self.cli_env()
-        for kind in ("unreadable", "truncated", "line-based", "empty", "zero-filled"):
+        moved = 0
+        for kind in ("unreadable", "truncated", "line-based", "empty", "zero-filled", "directory"):
             if kind == "unreadable" and os.geteuid() == 0:
                 continue
             for action in ("uninstall", "install"):
@@ -1135,6 +1232,9 @@ class OverwatchNexonFixTests(unittest.TestCase):
                         self.assertEqual(res.returncode, 0, res.stderr)
                     self.assertFalse(self.has_cross_cert(a) or self.has_cross_cert(c))
                     self.assertFalse(state.exists())
+                    # 전에 옮겨 둔 기록을 덮어쓰지 않는다.
+                    moved += 1
+                    self.assertEqual(len(list(state.parent.glob("*.broken*"))), moved)
 
     def test_unreadable_record_recovers_with_printed_chmod(self):
         if os.geteuid() == 0:
