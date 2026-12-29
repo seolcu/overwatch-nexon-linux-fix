@@ -151,6 +151,7 @@ class OverwatchNexonFixTests(unittest.TestCase):
         env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
         env.pop("OW_PREFIX", None)
         env.pop("WINEPREFIX", None)
+        env.pop("STEAM_COMPAT_DATA_PATH", None)
         return env
 
     def run_sourced(self, bash_snippet: str, env=None):
@@ -1457,19 +1458,87 @@ class OverwatchNexonFixTests(unittest.TestCase):
             self.assertEqual(cli("install").returncode, 0)
             self.assertEqual(cli("uninstall").returncode, 0)
             self.assertTrue(self.has_self_signed_root(pfx))
-        with self.subTest("registry already changed: do not report success"):
-            self.assertEqual(cli("install").returncode, 0)
-            backup.write_bytes(b"")
-            self.assertEqual(cli("install").returncode, 0)
+        for name, keep_copy in (("lost: rerun clears the record", False), ("lost: a good copy restores", True)):
+            with self.subTest(name):
+                self.assertEqual(cli("install").returncode, 0)
+                good = backup.read_bytes()
+                backup.write_bytes(b"")
+                res = cli("install")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("existing backup is empty", res.stderr)
+                res = cli("uninstall")
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("could not be restored", res.stderr)
+                self.assertFalse(self.has_cross_cert(pfx))
+                self.assertTrue(state.exists())
+                if keep_copy:
+                    backup.write_bytes(good)
+                # 안내한 명령을 그대로 실행한다.
+                hint = next(l for l in res.stderr.splitlines() if l.endswith(" uninstall"))
+                res = run_cmd(["sh", "-c", hint.strip()], env=env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(state.exists())
+                self.assertEqual(self.has_self_signed_root(pfx), keep_copy)
+                if not keep_copy:
+                    self.add_self_signed_root(pfx)
+                    backup.unlink()
+
+    def test_empty_backup_uninstall_succeeds_when_nothing_is_lost(self):
+        env, state = self.cli_env()
+        base = self.root.resolve()
+
+        def make(name, g4):
+            pfx = base / name
+            pfx.mkdir()
+            (pfx / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+            if g4:
+                self.add_self_signed_root(pfx)
+            (pfx / "system.reg.bak-overwatch-nexon-fix").write_bytes(b"")
+            return pfx, dict(env, OW_PREFIX=str(pfx))
+
+        def cli(command, use):
+            res = run_cmd([str(SCRIPT), command], env=use)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("existing backup is empty", res.stderr)
+
+        with self.subTest("no self-signed G4 to begin with"):
+            pfx, use = make("plain", False)
+            cli("install", use)
+            cli("uninstall", use)
+            self.assertFalse(self.has_cross_cert(pfx))
+            self.assertFalse(self.has_self_signed_root(pfx))
+        with self.subTest("nothing was changed, state of an older version"):
+            pfx, use = make("untouched", True)
+            shutil.rmtree(state, ignore_errors=True)
+            state.mkdir(parents=True)
+            (state / "prefix").write_text(f"{pfx}\n", encoding="utf-8")
             before = (pfx / "system.reg").read_bytes()
-            res = cli("uninstall")
-            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-            self.assertIn("backup is empty", res.stderr)
+            cli("uninstall", env)
             self.assertEqual((pfx / "system.reg").read_bytes(), before)
-            self.assertTrue(state.exists())
-            backup.unlink()
-            self.assertEqual(cli("uninstall").returncode, 0)
             self.assertFalse(state.exists())
+        with self.subTest("installed by an older version, G4 came back"):
+            pfx, use = make("returned", False)
+            cli("install", use)
+            self.add_self_signed_root(pfx)
+            (pfx / "system.reg.bak-overwatch-nexon-fix").write_bytes(b"")
+            cli("install", use)
+            cli("uninstall", use)
+            self.assertFalse(self.has_cross_cert(pfx))
+            self.assertTrue(self.has_self_signed_root(pfx))
+
+    def test_missing_certificate_hint_forgets_the_recorded_path(self):
+        env, state = self.cli_env()
+        base = self.root.resolve()
+        pfx, moved = base / "pfx", base / "moved"
+        self.install(env, pfx)
+        pfx.rename(moved)
+        pfx.symlink_to(moved)
+        (moved / "system.reg").write_text("WINE REGISTRY Version 2\n", encoding="utf-8")
+        res = self.run_game(env, pfx)
+        hint = next(l for l in res.stderr.splitlines() if " forget " in l)
+        res = run_cmd(["sh", "-c", hint.strip()], env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(state.exists())
 
 
 if __name__ == "__main__":

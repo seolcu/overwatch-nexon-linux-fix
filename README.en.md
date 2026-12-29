@@ -316,9 +316,11 @@ prefix, so earlier ones are just reported when auto-detection finds them; revert
 with the printed command. Prefixes outside the searched locations are not reported, so
 pass them with `OW_PREFIX` yourself.
 
-If the backup file is empty (an earlier version could leave one when the disk was full),
-`uninstall` does not change that prefix and exits with status `1`. If you have no good
-copy, delete the empty backup file and run it again; the registry is then left as is.
+Even if the backup file is empty (an earlier version could leave one when the disk was
+full), `uninstall` removes the cross-signed certificate. It exits with status `1` only when
+the original state cannot be restored: the certificate is there but the self-signed one is
+gone (`install` warns about this too). Put a good copy of the backup in place of the empty
+file if you have one, then run `uninstall` again; without one, that just clears the record.
 
 If you moved or deleted a prefix, the record of the old path remains and `uninstall`
 keeps failing. Revert a moved prefix with `OW_PREFIX=/new/path ... uninstall`, then drop

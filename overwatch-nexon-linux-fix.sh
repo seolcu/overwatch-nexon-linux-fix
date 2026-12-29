@@ -651,14 +651,15 @@ backup_registry() {
     local bak="$1/system.reg.bak-overwatch-nexon-fix" tmp
     if [ -f "$bak" ]; then
         [ -s "$bak" ] && return 0
-        # 비어 있는 백업(이전 버전이 남긴 것)은 원래 항목이 아직 있을 때만 새로 만든다.
-        # 이미 바뀐 레지스트리로 채우면 uninstall 이 원래 상태를 안다고 착각한다.
-        self_signed_root_present "$1" || return 0
+        # 비어 있는 백업(이전 버전이 남긴 것)은 원래 상태를 알 수 있을 때만 새로 만든다:
+        # 자체서명 G4 가 아직 있거나, 교차서명 인증서가 없어 바꾼 적이 없는 경우.
+        if cert_installed "$1" && ! self_signed_root_present "$1"; then return 0; fi
     fi
     tmp="$bak.tmp.$$"
     if cp "$1/system.reg" "$tmp"; then
         if [ -f "$bak" ] && [ ! -s "$bak" ]; then
-            mv -T "$tmp" "$bak" && return 0
+            # 빈 백업이 있는데 남아 있는 교차서명 인증서는 되돌릴 때 지울 대상이다.
+            revert_cert_entries "$1" "$tmp" && mv -T "$tmp" "$bak" && return 0
         # ln 은 이미 있는 이름을 덮어쓰지 않는다.
         elif ln -T "$tmp" "$bak" 2>/dev/null || [ -f "$bak" ]; then
             rm -f "$tmp"
@@ -681,6 +682,11 @@ prepare_prefix() {
 
     if [ "$need_cert" -eq 0 ] && [ "$need_purge" -eq 0 ]; then
         msg "프리픽스는 이미 준비돼 있습니다 / prefix already prepared"
+        local bak="$reg.bak-overwatch-nexon-fix"
+        if [ -f "$bak" ] && [ ! -s "$bak" ]; then
+            warn "기존 백업이 비어 있어 자체서명 G4 의 원래 상태를 알 수 없습니다. uninstall 은 교차서명 인증서만 지울 수 있습니다. 온전한 사본이 있으면 이 파일을 바꿔 두세요
+   The existing backup is empty, so uninstall cannot restore the self-signed G4. Replace it if you have a good copy: $bak"
+        fi
         return
     fi
     if pgrep -x wineserver >/dev/null 2>&1; then
@@ -759,8 +765,9 @@ PY
 
 # 백업 파일 전체를 되돌리면 설치 이후 게임·런처가 쓴 레지스트리가 모두 사라진다.
 # 우리가 건드린 두 항목(교차서명 인증서, 자체서명 G4 Root)만 백업 시점 상태로 맞춘다.
+# $2 는 고칠 파일 (기본 $1/system.reg)
 revert_cert_entries() {
-    OW_REG="$1/system.reg" OW_BAK="$1/system.reg.bak-overwatch-nexon-fix" \
+    OW_REG="${2:-$1/system.reg}" OW_BAK="$1/system.reg.bak-overwatch-nexon-fix" \
     OW_CROSS="$CROSS_G4" OW_SELF="$SELF_SIGNED_G4" python3 - <<'PY'
 import os, shutil, tempfile
 reg, bak = os.environ["OW_REG"], os.environ["OW_BAK"]
@@ -1308,15 +1315,15 @@ cmd_doctor() {
     fi
 }
 
-# install 로 준비한 프리픽스인지. 교차서명 인증서가 있거나 기록에 있으면 그렇게 본다.
-# 인증서를 먼저 보므로 forget 했거나 기록을 잃은 프리픽스도 계속 동작한다. 백업 파일은
-# uninstall 뒤에도 남으므로 근거로 쓰지 않는다.
-is_installed_prefix() {
+# install 기록에 있는 프리픽스면 0 이고, RECORDED_AS 에 기록된 경로를 넣는다.
+RECORDED_AS=""
+find_record() {
     local p
-    cert_installed "$1" && return 0
+    RECORDED_AS=""
     load_records || true    # 읽기만 한다. 기록이 손상됐어도 게임 실행은 막지 않는다.
+    if in_list "$1" "${RECORDS[@]}"; then RECORDED_AS="$1"; return 0; fi
     for p in "${RECORDS[@]}"; do
-        [[ "$p" == "$1" || "$p" -ef "$1" ]] && return 0
+        if [[ "$p" -ef "$1" ]]; then RECORDED_AS="$p"; return 0; fi
     done
     return 1
 }
@@ -1324,18 +1331,20 @@ is_installed_prefix() {
 # run 의 매 실행 정리. 되돌릴 수 없는 삭제는 하지 않되, 게임 실행은 막지 않는다.
 purge_before_run() {
     local pfx="$1" bak="$1/system.reg.bak-overwatch-nexon-fix"
-    if ! is_installed_prefix "$pfx"; then
-        warn "install 하지 않은 프리픽스라 레지스트리를 바꾸지 않습니다. 이대로는 픽스가 동작하지 않습니다.
+    # 교차서명 인증서를 먼저 보므로 forget 했거나 기록을 잃은 프리픽스도 계속 동작한다.
+    # 백업 파일은 uninstall 뒤에도 남으므로 근거로 쓰지 않는다.
+    if ! cert_installed "$pfx"; then
+        if ! find_record "$pfx"; then
+            warn "install 하지 않은 프리픽스라 레지스트리를 바꾸지 않습니다. 이대로는 픽스가 동작하지 않습니다.
    Not installed on this prefix, so its registry is left alone; the fix will not work until you run:
      OW_PREFIX=$(shell_path "$pfx") $(shell_path "$SELF") install"
-        return 0
-    fi
-    # 런처가 프리픽스를 다시 만들면 기록만 남고 인증서는 없다.
-    if ! cert_installed "$pfx"; then
+            return 0
+        fi
+        # 런처가 프리픽스를 다시 만들면 기록만 남고 인증서는 없다. forget 에는 기록된 경로를 준다.
         warn "설치 기록은 있지만 교차서명 인증서가 없는 프리픽스입니다. 여기서는 픽스가 동작하지 않습니다. 다시 install 하거나, 쓰지 않는 곳이면 기록을 지우세요.
    Recorded as installed but the cross-certificate is missing; the fix will not work there.
      OW_PREFIX=$(shell_path "$pfx") $(shell_path "$SELF") install
-     $(shell_path "$SELF") forget $(shell_path "$pfx")"
+     $(shell_path "$SELF") forget $(shell_path "$RECORDED_AS")"
     fi
     self_signed_root_present "$pfx" || return 0
     # install 때 바꿀 것이 없었던 프리픽스에는 백업이 없다.
@@ -1465,11 +1474,11 @@ uninstall_prefix() {
         warn "되돌리지 못함 (없거나 접근할 수 없음) / not reverted (missing or inaccessible): $pfx"
         return 1
     fi
-    local bak="$pfx/system.reg.bak-overwatch-nexon-fix"
-    if [ -f "$bak" ] && [ ! -s "$bak" ]; then
-        warn "되돌리지 못함 (백업이 비어 있음). 레지스트리는 그대로 둡니다. 온전한 사본이 없다면 이 빈 파일을 지우고 다시 uninstall 하세요
-   Not reverted (the backup is empty); the registry was left as is. If you have no good copy, delete the empty file and uninstall again: $bak"
-        return 1
+    local bak="$pfx/system.reg.bak-overwatch-nexon-fix" lost=0
+    # 백업이 비어 있어도 교차서명 인증서는 지운다. 자체서명 G4 를 정말 잃는 것은 우리가
+    # 바꾼 흔적(교차서명 인증서)은 있는데 G4 가 없는 경우뿐이다.
+    if [ -f "$bak" ] && [ ! -s "$bak" ] && cert_installed "$pfx" && ! self_signed_root_present "$pfx"; then
+        lost=1
     fi
     if [ -f "$bak" ]; then
         if ! revert_cert_entries "$pfx"; then
@@ -1481,6 +1490,11 @@ uninstall_prefix() {
         if cert_installed "$pfx"; then
             warn "교차서명 인증서는 백업에도 있어 남겨 두었습니다. 설치 전부터 있던 것인지 알 수 없습니다 (무해합니다)
    The cross-certificate is also in the backup, so it was kept; it may predate the install (harmless): $pfx"
+        fi
+        if [ "$lost" -eq 1 ]; then
+            warn "자체서명 G4 는 되돌리지 못했습니다 (백업이 비어 있음). 교차서명 인증서는 지웠습니다. 온전한 백업 사본이 있으면 빈 파일을 바꾼 뒤, 없으면 그대로 uninstall 을 한 번 더 실행해 기록을 정리하세요
+   The self-signed G4 could not be restored (the backup is empty); the cross-certificate was removed. Put a good copy in its place if you have one, then run uninstall again (without one, that just clears the record): $bak"
+            return 1
         fi
     else
         warn "백업이 없어 레지스트리는 그대로 둡니다 (교차서명 인증서는 무해합니다)
